@@ -126,8 +126,14 @@ app_event :: proc "c" (appstate: rawptr, event: ^sdl.Event) -> sdl.AppResult {
 
 	// Lifecycle. With main callbacks SDL delivers these here right away, so
 	// no SDL_AddEventWatch is needed.
+	case .WINDOW_FOCUS_LOST:
+		// A finger or mouse button released while we weren't looking would
+		// otherwise stay "down" forever.
+		game.clear_touches(&app.game)
+
 	case .WILL_ENTER_BACKGROUND:
 		app.paused = true
+		game.clear_touches(&app.game)
 		log.info("background")
 	case .DID_ENTER_FOREGROUND:
 		app.paused = false

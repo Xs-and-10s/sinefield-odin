@@ -2,7 +2,10 @@
 
 A mobile game in Odin with SDL3. iOS first, Android later. This is the starter:
 a full-screen window, an SDL-driven game loop, multi-touch input, and a
-clear-and-draw frame (a sine wave that bends toward each finger).
+the first mechanic: the **sineball** bobs on a sine wave around a red center
+line, and touching or dragging pulls the line to your finger's height. Tuning
+constants (amplitude, frequency, lerp speed, `SHOW_CENTER`) are at the top of
+`src/game/game.odin`.
 
 ## Layout
 

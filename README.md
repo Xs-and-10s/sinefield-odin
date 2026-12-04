@@ -15,7 +15,7 @@ clear-and-draw frame (a sine wave that bends toward each finger).
 | `ios/main.c`                 | Three-line C `main` that calls into the Odin library.                   |
 | `scripts/run_desktop.sh`     | Build and run on macOS/Linux.                                           |
 | `scripts/build_ios_lib.sh`   | Build `libsinefield.a` for device or simulator. Xcode runs it.          |
-| `scripts/fetch_sdl_ios.sh`   | Download `SDL3.xcframework` into `vendor/`.                             |
+| `scripts/fetch_sdl_ios.sh`   | Download `SDL3.xcframework` into `vendor/` (iOS, and macOS desktop).    |
 
 ## How it fits together
 
@@ -50,12 +50,24 @@ and each callback restores it first.
 ## Desktop (fast iteration)
 
 ```sh
-brew install sdl3          # macOS; on Linux install SDL3 from your distro or source
+scripts/fetch_sdl_ios.sh   # once, macOS: downloads SDL3.xcframework into vendor/
 scripts/run_desktop.sh     # debug build + run; Esc quits
 ```
 
-Homebrew's SDL3 may be a slightly different 3.x than the bindings. That is
-fine for development; iOS uses the pinned xcframework.
+`vendor:sdl3` links with `-lSDL3`, so the linker has to be told where SDL3
+is. `run_desktop.sh` looks in this order and says which one it used:
+
+1. **`vendor/SDL3.xcframework`** (macOS). The same pinned SDL 3.4.20 the iOS
+   build uses, so desktop and phone run identical SDL. The script links its
+   macOS slice and sets the rpath, so nothing gets installed system-wide.
+2. **Homebrew** (macOS): `brew install sdl3`. Homebrew's lib folder isn't on
+   the default linker path, which is what causes `ld: library 'SDL3' not
+   found`; the script passes it for you. Homebrew's SDL may be a slightly
+   newer 3.x than the bindings, which is fine for development.
+3. **Linux:** `pkg-config sdl3` from your distro's SDL3 dev package, or SDL
+   built from source.
+
+If none is found it stops with a message saying what to install.
 
 ## iOS
 

@@ -3,22 +3,59 @@
 #   scripts/run_desktop.sh            debug build, run
 #   scripts/run_desktop.sh release    optimized build, run
 #
-# Needs SDL3 installed where the linker can find it:
-#   macOS: brew install sdl3
-#   Linux: your distro's SDL3 dev package, or build SDL from source
+# Where SDL3 comes from, first match wins:
+#   macOS 1. vendor/SDL3.xcframework (scripts/fetch_sdl_ios.sh): same pinned
+#            SDL as the iOS build. Recommended.
+#         2. Homebrew: brew install sdl3
+#   Linux    pkg-config sdl3, or anything already on the linker path.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ODIN="${ODIN:-odin}"
-mkdir -p "$ROOT/build/desktop"
+OUT_DIR="$ROOT/build/desktop"
+mkdir -p "$OUT_DIR"
 
 OPT=(-debug)
 [[ "${1:-}" == "release" ]] && OPT=(-o:speed)
 
-EXTRA=()
-if [[ "$(uname)" == "Darwin" ]] && command -v brew >/dev/null; then
-	# Homebrew's lib dir is not on the default linker path on Apple Silicon.
-	EXTRA+=(-extra-linker-flags:"-L$(brew --prefix)/lib -Wl,-rpath,$(brew --prefix)/lib")
+die() { echo "error: $*" >&2; exit 1; }
+
+LIB_DIR=""   # directory holding libSDL3.dylib / libSDL3.so
+RPATH=""     # where the binary finds SDL3 at run time
+
+if [[ "$(uname)" == "Darwin" ]]; then
+	XCF="$ROOT/vendor/SDL3.xcframework"
+	if [[ -d "$XCF" ]]; then
+		# vendor:sdl3 links with -lSDL3, so expose the framework binary under
+		# that name. Its install name is @rpath/SDL3.framework/SDL3, so the
+		# rpath is the slice directory that holds SDL3.framework.
+		SLICE="$(find "$XCF" -maxdepth 1 -type d -name 'macos-*' | head -n1)"
+		[[ -n "$SLICE" && -e "$SLICE/SDL3.framework/SDL3" ]] || die "no macOS slice in $XCF"
+		LIB_DIR="$OUT_DIR/lib"
+		mkdir -p "$LIB_DIR"
+		ln -sf "$SLICE/SDL3.framework/SDL3" "$LIB_DIR/libSDL3.dylib"
+		RPATH="$SLICE"
+		echo "Using SDL3 from $XCF"
+	elif command -v brew >/dev/null && [[ -e "$(brew --prefix)/lib/libSDL3.dylib" ]]; then
+		LIB_DIR="$(brew --prefix)/lib"
+		RPATH="$LIB_DIR"
+		echo "Using SDL3 from Homebrew ($LIB_DIR)"
+	else
+		die "SDL3 not found. Either run scripts/fetch_sdl_ios.sh (recommended: same SDL as iOS) or: brew install sdl3"
+	fi
+else
+	if command -v pkg-config >/dev/null && pkg-config --exists sdl3; then
+		LIB_DIR="$(pkg-config --variable=libdir sdl3)"
+		RPATH="$LIB_DIR"
+		echo "Using SDL3 from pkg-config ($LIB_DIR)"
+	else
+		echo "warning: pkg-config can't find sdl3; relying on the default linker path" >&2
+	fi
 fi
 
-exec "$ODIN" run "$ROOT/src" "${OPT[@]}" -vet ${EXTRA[@]+"${EXTRA[@]}"} -out:"$ROOT/build/desktop/sinefield"
+EXTRA=()
+if [[ -n "$LIB_DIR" ]]; then
+	EXTRA+=(-extra-linker-flags:"-L$LIB_DIR -Wl,-rpath,$RPATH")
+fi
+
+exec "$ODIN" run "$ROOT/src" "${OPT[@]}" -vet ${EXTRA[@]+"${EXTRA[@]}"} -out:"$OUT_DIR/sinefield"

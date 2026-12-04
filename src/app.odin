@@ -44,7 +44,9 @@ app_init :: proc "c" (appstate: ^rawptr, argc: c.int, argv: [^]cstring) -> sdl.A
 	app.ctx = context
 	appstate^ = app
 
-	sdl.SetAppMetadata("Sinefield", "0.1.0", "com.example.sinefield")
+	if !sdl.SetAppMetadata("Sinefield", "0.1.0", "com.example.sinefield") {
+		log.warnf("SDL_SetAppMetadata failed: %s", sdl.GetError()) // cosmetic; keep going
+	}
 
 	when !IS_MOBILE {
 		// Turn mouse clicks into finger events so desktop exercises the

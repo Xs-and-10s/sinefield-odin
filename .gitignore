@@ -1,0 +1,7 @@
+/build/
+/vendor/SDL3.xcframework/
+/ios/*.xcodeproj/
+/ios/Info.plist
+.DS_Store
+xcuserdata/
+*.dSYM/

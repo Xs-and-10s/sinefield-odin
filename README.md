@@ -1,0 +1,120 @@
+# Sinefield
+
+A mobile game in Odin with SDL3. iOS first, Android later. This is the starter:
+a full-screen window, an SDL-driven game loop, multi-touch input, and a
+clear-and-draw frame (a sine wave that bends toward each finger).
+
+## Layout
+
+| Path                         | What                                                                    |
+|------------------------------|-------------------------------------------------------------------------|
+| `src/app.odin`               | SDL3 main callbacks: init, iterate, event, quit. Lifecycle and touch.   |
+| `src/entry.odin`             | Entry points: Odin `main` on desktop, exported `sinefield_main` on iOS. |
+| `src/game/game.odin`         | Platform-agnostic game state, touch tracking, drawing.                  |
+| `ios/project.yml`            | XcodeGen spec for the iOS app target.                                   |
+| `ios/main.c`                 | Three-line C `main` that calls into the Odin library.                   |
+| `scripts/run_desktop.sh`     | Build and run on macOS/Linux.                                           |
+| `scripts/build_ios_lib.sh`   | Build `libsinefield.a` for device or simulator. Xcode runs it.          |
+| `scripts/fetch_sdl_ios.sh`   | Download `SDL3.xcframework` into `vendor/`.                             |
+
+## How it fits together
+
+SDL3's **main callbacks** own the loop (`SDL_AppInit/Iterate/Event/Quit`).
+That is the model SDL recommends for iOS and Android, where the OS owns the
+run loop, and it runs unchanged on desktop.
+
+- **Desktop:** Odin builds a normal executable. `main` calls
+  `sdl.EnterAppMainCallbacks`. Mouse clicks are turned into finger events
+  (`SDL_HINT_MOUSE_TOUCH_EVENTS`) so desktop runs the same touch code as the phone.
+- **iOS:** Odin builds a static library with `-target:darwin_arm64
+  -subtarget:iphone|iphonesimulator -build-mode:static -no-entry-point`.
+  Xcode links it with `SDL3.xcframework`. `ios/main.c` calls the exported
+  `sinefield_main`, which starts the Odin runtime, then `SDL_RunApp` →
+  `UIApplicationMain` → `SDL_EnterAppMainCallbacks`. This is the same chain
+  `SDL_main.h` generates in C.
+
+Every SDL callback is `proc "c"`, so `App` stores an Odin `runtime.Context`
+and each callback restores it first.
+
+## Requirements
+
+| Tool    | Version used here                         | Status |
+|---------|-------------------------------------------|--------|
+| Odin    | `dev-2026-12` (released 2026-12-01)       | Checked: latest release and the ABI break; do not mix older Odin objects |
+| SDL3    | 3.4.20                                    | Checked: matches `vendor/sdl3/sdl3_version.odin` in dev-2026-12, and the `SDL3-3.4.20.dmg` release asset exists |
+| Xcode   | 16 or newer                               | Guess |
+| XcodeGen| any recent (`brew install xcodegen`)      | Guess |
+| iOS min | 17.4                                      | Odin's default iOS minimum (per research thread); lower is untested |
+| Mac     | Apple Silicon                             | Assumed: x86_64 simulators are excluded |
+
+## Desktop (fast iteration)
+
+```sh
+brew install sdl3          # macOS; on Linux install SDL3 from your distro or source
+scripts/run_desktop.sh     # debug build + run; Esc quits
+```
+
+Homebrew's SDL3 may be a slightly different 3.x than the bindings. That is
+fine for development; iOS uses the pinned xcframework.
+
+## iOS
+
+```sh
+scripts/fetch_sdl_ios.sh                     # once: vendor/SDL3.xcframework
+cd ios && xcodegen generate && open Sinefield.xcodeproj
+```
+
+Then pick a simulator and Run. For a device, set `DEVELOPMENT_TEAM` and a real
+`PRODUCT_BUNDLE_IDENTIFIER` in `ios/project.yml`, regenerate, and Run.
+
+The Xcode pre-build phase runs `scripts/build_ios_lib.sh`, which picks
+`iphone` or `iphonesimulator` from Xcode's `PLATFORM_NAME`. Xcode does not see
+your shell `PATH`, so if `odin` is not in `~/odin`, `/opt/homebrew/bin` or
+`/usr/local/bin`, set `ODIN` in the script phase or your environment.
+
+You can build the library alone with `scripts/build_ios_lib.sh iphonesimulator`.
+
+## Not verified yet
+
+Nothing here has been compiled. The cloud machine that wrote it is Linux, so
+it could not run Xcode or link for iOS, and running the Odin compiler there
+was not allowed. All SDL names and signatures were read from the
+`vendor:sdl3` bindings in Odin dev-2026-12, and the Odin flags from that
+compiler's built-in help text. Things most likely to need a tweak on first build:
+
+1. **`runtime._startup_runtime()`** in `entry.odin`. The runtime's own comment
+   says to call it when you own the entry point, but I have not seen it used
+   from an iOS static library. If linking fails on `__$startup_runtime`, the
+   fallback is to drop `-no-entry-point`, let Odin's static library provide C
+   `main`, delete `ios/main.c`, and add `-force_load` for the library in
+   `OTHER_LDFLAGS`.
+2. **`foreign import "system:SDL3"`** inside `vendor:sdl3` is ignored for a
+   static library (Xcode links the framework). Odin may print a warning.
+3. **`UILaunchScreen: {}`** is used instead of a storyboard to get a true
+   full-screen app. If iOS letterboxes, add a `LaunchScreen.storyboard`.
+
+## Odin "new ABI"
+
+Odin dev-2026-12 is itself the ABI break: never mix Odin objects built before
+and after it. It has no `-abi`-style switch (its help text lists none). What
+landed recently is ABI conformance work: PR #8547 "ABI: Match MSVC and
+clang" in dev-2026-12, and the ABI conformance harness in dev-2026-09. For
+this project the relevant part is arm64: 16-byte, 16-aligned aggregates now
+pass as clang does, which matters when passing structs by value to SDL. The
+starter uses only `"c"` procs at the SDL boundary, so it follows whatever the
+compiler does. Confirm with the research thread if "new ABI" means something
+more specific.
+
+## Adding Android later
+
+The code is already split so Android needs new build glue, not new game code:
+
+- `IS_ANDROID` and the `K_AC_BACK` (Back button) handling are already in `app.odin`.
+- SDL3 on Android runs through its Java `SDLActivity`, which loads
+  `libmain.so` and calls `SDL_main`. Odin would build
+  `-target:linux_arm64 -subtarget:android -build-mode:shared` and export
+  `SDL_main` (calling `sdl.EnterAppMainCallbacks`), mirroring `ios_sdl_main`.
+- Odin's own `odin bundle android` and `examples/android` use NativeActivity,
+  not SDL. They are a useful reference for NDK setup (`ODIN_ANDROID_NDK`,
+  `ODIN_ANDROID_SDK`, `-minimum-os-version:29` as the floor), but the SDL
+  route likely means a Gradle project from SDL's `android-project` template.

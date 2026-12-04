@@ -1,0 +1,64 @@
+# XcodeGen spec. Generate the Xcode project with:
+#   cd ios && xcodegen generate
+# The generated Sinefield.xcodeproj is a build product; this file is the source.
+name: Sinefield
+
+options:
+  bundleIdPrefix: com.example            # change before shipping
+  deploymentTarget:
+    iOS: "17.4"                           # Odin dev-2026-12 default minimum for iOS
+  createIntermediateGroups: true
+
+settings:
+  base:
+    DEVELOPMENT_TEAM: ""                  # your Apple team id, for device builds
+
+targets:
+  Sinefield:
+    type: application
+    platform: iOS
+    sources:
+      - path: main.c
+
+    preBuildScripts:
+      - name: Build Odin library
+        script: |
+          "${SRCROOT}/../scripts/build_ios_lib.sh"
+        basedOnDependencyAnalysis: false   # always run; odin is fast and has its own cache
+
+    dependencies:
+      - framework: ../vendor/SDL3.xcframework
+        embed: true
+        codeSign: true
+
+    info:
+      path: Info.plist                    # generated from the properties below
+      properties:
+        CFBundleDisplayName: Sinefield
+        UILaunchScreen: {}                # full-screen launch without a storyboard
+        UIRequiresFullScreen: true
+        UIStatusBarHidden: true
+        UIApplicationSupportsIndirectInputEvents: true
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.sinefield
+        TARGETED_DEVICE_FAMILY: "1,2"     # iPhone and iPad
+        # Link the Odin library the pre-build script just made.
+        LIBRARY_SEARCH_PATHS: "$(SRCROOT)/../build/ios/$(PLATFORM_NAME)"
+        OTHER_LDFLAGS: "-lsinefield"
+        # The pre-build script writes to ../build, outside the sandbox.
+        ENABLE_USER_SCRIPT_SANDBOXING: NO
+        # One arch per platform keeps the Odin build simple.
+        EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+        ONLY_ACTIVE_ARCH: YES
+        # Odin's output has no bitcode and no Swift; nothing else to set.

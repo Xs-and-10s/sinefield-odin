@@ -1,0 +1,57 @@
+#!/usr/bin/env bash
+# Builds src/ into a static library for iOS: build/ios/<platform>/libsinefield.a
+#
+# Xcode runs this as a pre-build script and passes PLATFORM_NAME, ARCHS,
+# CONFIGURATION and IPHONEOS_DEPLOYMENT_TARGET. You can also run it by hand:
+#   scripts/build_ios_lib.sh iphonesimulator
+#   scripts/build_ios_lib.sh iphoneos
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+# Xcode does not inherit your shell PATH. Set ODIN in your environment or
+# ios/project.yml if odin is somewhere else.
+ODIN="${ODIN:-}"
+if [[ -z "$ODIN" ]]; then
+	for cand in "$(command -v odin || true)" "$HOME/odin/odin" "/opt/homebrew/bin/odin" "/usr/local/bin/odin"; do
+		if [[ -n "$cand" && -x "$cand" ]]; then ODIN="$cand"; break; fi
+	done
+fi
+[[ -x "$ODIN" ]] || { echo "error: odin not found; set ODIN=/path/to/odin" >&2; exit 1; }
+
+PLATFORM="${PLATFORM_NAME:-${1:-iphonesimulator}}"
+case "$PLATFORM" in
+	iphoneos)        SUBTARGET=iphone ;;
+	iphonesimulator) SUBTARGET=iphonesimulator ;;
+	*) echo "error: unsupported platform '$PLATFORM'" >&2; exit 1 ;;
+esac
+
+# One arch per build. Device is always arm64. The project excludes x86_64
+# simulators, so Apple Silicon Macs only (see README).
+ARCH="${ARCHS:-arm64}"; ARCH="${ARCH%% *}"
+case "$ARCH" in
+	arm64)  TARGET=darwin_arm64 ;;
+	x86_64) TARGET=darwin_amd64 ;;
+	*) echo "error: unsupported arch '$ARCH'" >&2; exit 1 ;;
+esac
+
+MIN_OS="${IPHONEOS_DEPLOYMENT_TARGET:-17.4}"
+
+if [[ "${CONFIGURATION:-Debug}" == "Release" ]]; then
+	OPT=(-o:speed)
+else
+	OPT=(-debug -o:none)
+fi
+
+OUT_DIR="$ROOT/build/ios/$PLATFORM"
+mkdir -p "$OUT_DIR"
+
+set -x
+"$ODIN" build "$ROOT/src" \
+	-target:"$TARGET" \
+	-subtarget:"$SUBTARGET" \
+	-minimum-os-version:"$MIN_OS" \
+	-build-mode:static \
+	-no-entry-point \
+	"${OPT[@]}" \
+	-out:"$OUT_DIR/libsinefield.a"

@@ -19,6 +19,8 @@ constants (amplitude, frequency, lerp speed, `SHOW_CENTER`) are at the top of
 | `src/game/draw.odin`         | Rendering and the HUD (score, mute button, start and game-over text).   |
 | `src/game/pickups.odin`      | +5 bonuses and shields.                                                 |
 | `src/game/audio.odin`        | Procedural sound: explosion sample, ball tone, main-thread mixer.       |
+| `src/game/drums.odin`        | The procedural taiko-feel drum track that builds with the difficulty.   |
+| `tools/audio_preview/`       | Renders a fast-forwarded run's audio to WAV, no device needed.          |
 | `tests/sim/`                 | Headless simulation tests: fairness and chain-reaction frequency.       |
 | `ios/project.yml`            | XcodeGen spec for the iOS app target.                                   |
 | `ios/main.c`                 | Three-line C `main` that calls into the Odin library.                   |
@@ -92,7 +94,13 @@ BOOM gives way to GAME OVER; tap to retry.
 Many mines are aimed at the ball's current height (when the lane allows), so
 standing still doesn't work. The ball glows at each peak and trough of its
 swing. Sound is all synthesized: a tone that rises as the ball goes up, and
-explosions. The speaker button (top right) mutes; the best score and mute
+explosions. During a solo run a procedural, taiko-feel drum track
+(`drums.odin`) builds with the difficulty: a heartbeat at first, rim clicks
+and stick patterns as the mines crowd in, then full drums, fills and double
+time as the speed climbs. It stays out of the tone's 330-990 Hz band and dips
+when the tone swells. `DRUM_GAIN` sets its level and `DRUMS_ENABLED` turns it
+off. Render a preview with `odin run tools/audio_preview -- /tmp`.
+The speaker button (top right) mutes everything; the best score and mute
 setting are saved in SDL's pref folder.
 
 Difficulty ramps in two stages by time survived: mines get denser
@@ -124,7 +132,10 @@ A bot that does nothing must die quickly (median under 12 s). A bot that follows
 portrait, landscape and iPad shapes and must never die. A second test dies on
 purpose at different times and prints how often chains happen. Others check
 that a seed makes the identical field at a steady 60 Hz and at a ragged
-30-120 Hz with hitches, and that SOLO starts while RACE doesn't. SDL3 has to be
+30-120 Hz with hitches, and that SOLO starts while RACE doesn't. The drum
+tests check that a rewind replays identical samples, that the drums are
+silent outside a run, leave the shared random generator alone, duck, and stay
+at least 30 dB down in the tone's band. SDL3 has to be
 installed for it to link (no window opens).
 
 ## iOS

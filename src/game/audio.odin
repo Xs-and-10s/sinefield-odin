@@ -4,6 +4,7 @@ Procedural audio: nothing is loaded from disk.
 	tone   follows the ball: higher on screen, higher pitch. A band-limited
 	       square wave by default (see Tone_Wave for the others), softened
 	       by a gentle low-pass. It swells slightly at each peak and trough.
+	drums  a taiko-feel rhythm track during a run (drums.odin).
 	boom   one explosion sample, synthesized at startup (noise through a
 	       closing low-pass filter, a falling sub-bass thump, and a crack).
 	       Each explosion plays it at a random speed so chains don't sound
@@ -102,17 +103,13 @@ Audio :: struct {
 	tone_freq:  f32,
 	tone_gain:  f32,
 	master:     f32, // fades toward 0 when muted, so muting doesn't click
+	drums:      Drums,
 	buf:        [AUDIO_CHUNK]f32,
 }
 
 // Returns false if there's no audio device; the game runs silently then.
 audio_init :: proc(a: ^Audio) -> bool {
-	a.samples[.Boom] = make_boom()
-	a.samples[.Chime] = make_chime()
-	a.samples[.Shield_Up] = make_sweep(440, 1320, 0.22, .Triangle, 0.5)
-	a.samples[.Shield_Break] = make_shield_break()
-	a.tone_freq = TONE_LOW
-	a.wave = TONE_WAVE
+	audio_make_sounds(a)
 	spec := sdl.AudioSpec{format = .F32, channels = 1, freq = AUDIO_RATE}
 	a.stream = sdl.OpenAudioDeviceStream(sdl.AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nil, nil)
 	if a.stream == nil do return false
@@ -120,9 +117,21 @@ audio_init :: proc(a: ^Audio) -> bool {
 	return true
 }
 
+// Synthesizes every sample, with no device (tools/audio_preview uses this).
+audio_make_sounds :: proc(a: ^Audio) {
+	a.samples[.Boom] = make_boom()
+	a.samples[.Chime] = make_chime()
+	a.samples[.Shield_Up] = make_sweep(440, 1320, 0.22, .Triangle, 0.5)
+	a.samples[.Shield_Break] = make_shield_break()
+	drums_init(&a.drums)
+	a.tone_freq = TONE_LOW
+	a.wave = TONE_WAVE
+}
+
 audio_quit :: proc(a: ^Audio) {
 	if a.stream != nil do sdl.DestroyAudioStream(a.stream)
 	for buf in a.samples do delete(buf)
+	drums_quit(&a.drums)
 	a^ = {}
 }
 
@@ -130,7 +139,7 @@ audio_pause :: proc(a: ^Audio, paused: bool) {
 	if a.stream == nil do return
 	if paused {
 		sdl.PauseAudioStreamDevice(a.stream)
-		sdl.ClearAudioStream(a.stream)
+		clear_queued(a)
 	} else {
 		sdl.ResumeAudioStreamDevice(a.stream)
 	}
@@ -216,6 +225,14 @@ make_shield_break :: proc() -> []f32 {
 	return out
 }
 
+// Throw away queued, unplayed audio. The drum clock steps back to match, so
+// the groove carries on without a skip.
+clear_queued :: proc(a: ^Audio) {
+	queued := sdl.GetAudioStreamQueued(a.stream)
+	sdl.ClearAudioStream(a.stream)
+	if queued > 0 do drums_rewind(&a.drums, i64(queued) / size_of(f32))
+}
+
 // Call once per frame, after update. Starts requested sounds and keeps the
 // stream fed.
 audio_pump :: proc(a: ^Audio, s: ^State) {
@@ -226,7 +243,8 @@ audio_pump :: proc(a: ^Audio, s: ^State) {
 
 	// Drop audio that's queued but not yet playing, so the new sound starts
 	// now instead of after it. The tone loses a few ms, which the boom hides.
-	if started do sdl.ClearAudioStream(a.stream)
+	if started do clear_queued(a)
+	drums_update(&a.drums, drum_source(s))
 
 	src := Tone_Source{
 		time   = s.time,
@@ -297,6 +315,10 @@ synth :: proc(a: ^Audio, src: Tone_Source, t0: f64, target_master: f32) {
 		raw := oscillator(a.wave, a.tone_phase, dt)
 		a.tone_lp += (raw - a.tone_lp) * lp_k
 		v := a.tone_lp * a.tone_gain
+
+		// Drums dip while the tone swells, so the swell reads clearly.
+		swell := (a.tone_gain / TONE_GAIN - 1) / TONE_SWELL
+		v += drums_sample(&a.drums, swell)
 
 		for &voice in a.voices {
 			if !voice.active do continue

@@ -1,0 +1,87 @@
+/*
+Renders a preview of the game's audio to WAV files, no window or device:
+
+	odin run tools/audio_preview -- out_dir
+
+A fast-forwarded solo run: the difficulty ramp plays out at 1.5x (about
+45 s of sound covers the first ~67 s of a run), the ball drifts up and down,
+mines are passed at the rate the ramp spawns them, and the run ends in a
+boom. Writes drums+tone.wav and drums-only.wav (16-bit mono, 48 kHz).
+*/
+package audio_preview
+
+import "core:fmt"
+import "core:math"
+import "core:os"
+
+import game "../../src/game"
+
+RAMP_SPEEDUP :: 1.5
+RUN_SECONDS  :: 45.0 // of sound
+TAIL_SECONDS :: 2.5  // after the boom
+
+main :: proc() {
+	dir := len(os.args) > 1 ? os.args[1] : "."
+	both := render(true)
+	drums := render(false)
+	write_wav(fmt.tprintf("%s/drums+tone.wav", dir), both)
+	write_wav(fmt.tprintf("%s/drums-only.wav", dir), drums)
+	fmt.printfln("wrote %.1f s to %s", RUN_SECONDS + TAIL_SECONDS, dir)
+}
+
+render :: proc(with_tone: bool) -> []f32 {
+	a := new(game.Audio)
+	game.audio_make_sounds(a)
+	a.master = 1
+	chunk_s := f64(game.AUDIO_CHUNK) / game.AUDIO_RATE
+	chunks := int((RUN_SECONDS + TAIL_SECONDS) / chunk_s)
+	out := make([]f32, chunks * game.AUDIO_CHUNK)
+
+	score: f32
+	for c in 0 ..< chunks {
+		t := f64(c) * chunk_s
+		alive := t < RUN_SECONDS
+		ramp_t := f32(t) * RAMP_SPEEDUP
+		diff := game.difficulty_at(ramp_t)
+		if alive do score += f32(chunk_s) * RAMP_SPEEDUP * diff.speed / diff.gap
+		else if t - chunk_s < RUN_SECONDS {
+			game.start_voice(a, {kind = .Boom, gain = 1, rate = 0.85})
+		}
+		game.drums_update(&a.drums, {
+			playing = alive,
+			density = diff.density,
+			speed   = clamp((diff.speed - game.SPEED_START) / (game.SPEED_MAX - game.SPEED_START), 0, 1),
+			score   = int(score),
+		})
+		center := 0.5 + 0.25 * math.sin(f32(t) * 0.7) * math.sin(f32(t) * 0.23 + 1)
+		src := game.Tone_Source{time = t, center = center, target = center, alive = alive && with_tone}
+		game.synth(a, src, t, 1)
+		copy(out[c * game.AUDIO_CHUNK:], a.buf[:])
+	}
+	return out
+}
+
+write_wav :: proc(path: string, samples: []f32) {
+	data := make([]byte, 44 + 2 * len(samples))
+	put32 :: proc(b: []byte, at: int, v: u32) { b[at], b[at+1], b[at+2], b[at+3] = u8(v), u8(v >> 8), u8(v >> 16), u8(v >> 24) }
+	put16 :: proc(b: []byte, at: int, v: u16) { b[at], b[at+1] = u8(v), u8(v >> 8) }
+	copy(data[0:], "RIFF")
+	put32(data, 4, u32(36 + 2 * len(samples)))
+	copy(data[8:], "WAVEfmt ")
+	put32(data, 16, 16)
+	put16(data, 20, 1) // PCM
+	put16(data, 22, 1) // mono
+	put32(data, 24, game.AUDIO_RATE)
+	put32(data, 28, game.AUDIO_RATE * 2)
+	put16(data, 32, 2)
+	put16(data, 34, 16)
+	copy(data[36:], "data")
+	put32(data, 40, u32(2 * len(samples)))
+	for v, i in samples {
+		put16(data, 44 + 2 * i, u16(i16(clamp(v, -1, 1) * 32767)))
+	}
+	if err := os.write_entire_file(path, data); err != nil {
+		fmt.eprintfln("can't write %s: %v", path, err)
+		os.exit(1)
+	}
+}

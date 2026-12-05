@@ -1,10 +1,12 @@
 /*
 Renders a preview of the game's audio to WAV files, no window or device:
 
-	odin run tools/audio_preview -- out_dir
+	odin run tools/audio_preview -- out_dir [seconds] [ramp_speedup]
 
-A fast-forwarded solo run: the difficulty ramp plays out at 1.5x (about
-45 s of sound covers the first ~67 s of a run), the ball drifts up and down,
+A solo run: by default fast-forwarded, the difficulty ramp playing out at
+1.5x (45 s of sound covers the first ~67 s of a run). For a real-time run,
+pass e.g. `105 1`: the ramp tops out at 65 s, then 40 s at full speed. The
+ball drifts up and down,
 mines are passed at the rate the ramp spawns them, and the run ends in a
 boom. Writes drums+tone.wav and drums-only.wav (16-bit mono, 48 kHz).
 */
@@ -13,20 +15,23 @@ package audio_preview
 import "core:fmt"
 import "core:math"
 import "core:os"
+import "core:strconv"
 
 import game "../../src/game"
 
-RAMP_SPEEDUP :: 1.5
-RUN_SECONDS  :: 45.0 // of sound
-TAIL_SECONDS :: 2.5  // after the boom
+ramp_speedup: f64 = 1.5
+run_seconds:  f64 = 45 // of sound
+TAIL_SECONDS :: 2.5    // after the boom
 
 main :: proc() {
 	dir := len(os.args) > 1 ? os.args[1] : "."
+	if len(os.args) > 2 do run_seconds, _ = strconv.parse_f64(os.args[2])
+	if len(os.args) > 3 do ramp_speedup, _ = strconv.parse_f64(os.args[3])
 	both := render(true)
 	drums := render(false)
 	write_wav(fmt.tprintf("%s/drums+tone.wav", dir), both)
 	write_wav(fmt.tprintf("%s/drums-only.wav", dir), drums)
-	fmt.printfln("wrote %.1f s to %s", RUN_SECONDS + TAIL_SECONDS, dir)
+	fmt.printfln("wrote %.1f s to %s", run_seconds + TAIL_SECONDS, dir)
 }
 
 render :: proc(with_tone: bool) -> []f32 {
@@ -34,17 +39,25 @@ render :: proc(with_tone: bool) -> []f32 {
 	game.audio_make_sounds(a)
 	a.master = 1
 	chunk_s := f64(game.AUDIO_CHUNK) / game.AUDIO_RATE
-	chunks := int((RUN_SECONDS + TAIL_SECONDS) / chunk_s)
+	chunks := int((run_seconds + TAIL_SECONDS) / chunk_s)
 	out := make([]f32, chunks * game.AUDIO_CHUNK)
 
 	score: f32
+	last_block := -2
+	fill_names := [game.FILL_COUNT]string{"call and response", "stop-time", "rolling build", "three against four", "heavy and sparse"}
 	for c in 0 ..< chunks {
+		if with_tone && a.drums.running && a.drums.block != last_block {
+			last_block = a.drums.block
+			fmt.printfln("%d:%04.1f  block %d: %d bars of rhythm, %.1f of silence, ends with %s",
+				int(f64(c) * chunk_s) / 60, math.mod(f64(c) * chunk_s, 60),
+				a.drums.block, a.drums.block_rhythm / 16, f32(a.drums.block_silence) / 16, fill_names[a.drums.fill])
+		}
 		t := f64(c) * chunk_s
-		alive := t < RUN_SECONDS
-		ramp_t := f32(t) * RAMP_SPEEDUP
+		alive := t < run_seconds
+		ramp_t := f32(t * ramp_speedup)
 		diff := game.difficulty_at(ramp_t)
-		if alive do score += f32(chunk_s) * RAMP_SPEEDUP * diff.speed / diff.gap
-		else if t - chunk_s < RUN_SECONDS {
+		if alive do score += f32(chunk_s * ramp_speedup) * diff.speed / diff.gap
+		else if t - chunk_s < run_seconds {
 			game.start_voice(a, {kind = .Boom, gain = 1, rate = 0.85})
 		}
 		game.drums_update(&a.drums, {

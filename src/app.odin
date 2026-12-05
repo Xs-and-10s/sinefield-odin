@@ -44,7 +44,7 @@ app_init :: proc "c" (appstate: ^rawptr, argc: c.int, argv: [^]cstring) -> sdl.A
 	app.ctx = context
 	appstate^ = app
 
-	if !sdl.SetAppMetadata("Sinefield", "0.1.0", "com.example.sinefield") {
+	if !sdl.SetAppMetadata("Sinefield", "0.1.0", "com.xsand10s.sinefield") {
 		log.warnf("SDL_SetAppMetadata failed: %s", sdl.GetError()) // cosmetic; keep going
 	}
 
@@ -98,6 +98,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 
 	game.update(&app.game, dt)
 	game.draw(&app.game, app.renderer)
+	free_all(context.temp_allocator) // HUD text is formatted into temp memory
 	return .CONTINUE
 }
 

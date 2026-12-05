@@ -27,7 +27,7 @@ BONUS_POINTS :: 5
 BONUS_FIRST  :: 4.0  // seconds into a run before the first +5
 BONUS_EVERY  :: [2]f32{5, 9}  // seconds between them (random in range)
 
-SHIELD_FIRST :: 15.0
+SHIELD_FIRST :: 8.0 
 SHIELD_EVERY :: [2]f32{20, 30}
 SHIELD_GRACE :: 0.8  // seconds of invulnerability after a shield pops
 

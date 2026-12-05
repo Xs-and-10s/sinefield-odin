@@ -81,6 +81,8 @@ draw :: proc(s: ^State, r: ^sdl.Renderer) {
 	sdl.SetRenderDrawColorFloat(r, 0.04, 0.05, 0.12, 1)
 	sdl.RenderClear(r)
 
+	draw_background(s, r, fw, fh, ox, oy, false)
+
 	// Center line.
 	when SHOW_CENTER {
 		if s.phase != .Dead {
@@ -131,6 +133,8 @@ draw :: proc(s: ^State, r: ^sdl.Renderer) {
 		}
 		if s.shield do draw_shield(s, r, bx, by, half)
 	}
+
+	draw_background(s, r, fw, fh, ox, oy, true)
 
 	// Flash.
 	if s.flash > 0 {

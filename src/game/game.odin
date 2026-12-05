@@ -15,6 +15,7 @@ Files in this package:
 	minefield.odin  difficulty ramp, fair mine spawning, scoring, collisions
 	fx.odin         explosions, chain reactions, particles, shake, hit-stop
 	pickups.odin    +5 bonuses and shields
+	background.odin parallax stars, dust, far mines, and a faint foreground
 	audio.odin      procedural sound: explosion, ball tone, mixing
 	draw.odin       rendering and the HUD
 
@@ -108,6 +109,7 @@ State :: struct {
 	using field:   Minefield,
 	using fx:      Fx,
 	using pickups: Pickups,
+	using background: Background,
 }
 
 on_mute_button :: proc(s: ^State, x, y: f32) -> bool {
@@ -218,6 +220,7 @@ init :: proc(s: ^State) {
 	if s.aspect == 0 do s.aspect = 393.0 / 852.0 // until the first draw tells us
 	minefield_init(s)
 	pickups_init(s)
+	background_init(s)
 	s.initialized = true
 }
 

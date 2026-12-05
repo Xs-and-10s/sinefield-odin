@@ -58,7 +58,7 @@ MAX_VOICES   :: 12
 TONE_LOW     :: 330.0 // Hz at the bottom of the screen
 TONE_HIGH    :: 990.0 // Hz at the top
 TONE_WAVE    :: Tone_Wave.Square
-TONE_GAIN    :: 0.012 // quiet: a backing hum under the drums; square waves are loud for their size
+TONE_GAIN    :: 0.010 // quiet: a backing hum under the drums; square waves are loud for their size
 TONE_SWELL   :: 0.35  // extra loudness at a peak or trough
 TONE_LOWPASS :: 3500.0 // Hz; takes the fizz off the edges
 

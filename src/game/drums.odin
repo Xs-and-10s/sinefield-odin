@@ -62,7 +62,7 @@ import "core:math"
 
 DRUMS_ENABLED :: true // false: no drum track at all
 
-DRUM_GAIN        :: 0.28  // overall drum level; about 1.5x as loud as the tone during rhythm
+DRUM_GAIN        :: 0.30  // overall drum level; about 1.75x as loud as the tone during rhythm
 DRUM_TEMPO_START :: 92.0  // BPM at the start of a run
 DRUM_TEMPO_END   :: 104.0 // BPM at full scroll speed
 DRUM_DUCK        :: 0.55  // how far the drums dip at the peak of a tone swell (0..1)

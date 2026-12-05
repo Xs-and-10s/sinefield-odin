@@ -129,6 +129,7 @@ ball_hit :: proc(s: ^State, mine_index: int) -> (dead: bool) {
 shield_break :: proc(s: ^State, mine_index: int) {
 	s.shield = false
 	s.invulnerable = SHIELD_GRACE
+	schedule_shield(s) // a held shield doesn't bank time toward the next one
 	play_sfx(s, .Shield_Break, 0.6)
 	detonate(s, mine_index)
 	s.chain += CHAIN_BONUS // a mine destroyed is a mine passed

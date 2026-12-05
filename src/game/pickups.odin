@@ -27,8 +27,9 @@ BONUS_POINTS :: 5
 BONUS_FIRST  :: 4.0  // seconds into a run before the first +5
 BONUS_EVERY  :: [2]f32{5, 9}  // seconds between them (random in range)
 
-SHIELD_FIRST :: 8.0 
-SHIELD_EVERY :: [2]f32{20, 30}
+SHIELD_FIRST :: 20.0 // seconds into a run: lands as the density ramp bites
+SHIELD_EVERY :: [2]f32{25, 35} // seconds until the next one, counted from when
+                                // one spawns (if missed) or breaks (if used)
 SHIELD_GRACE :: 0.8  // seconds of invulnerability after a shield pops
 
 POPUP_LIFE   :: 0.8
@@ -66,6 +67,10 @@ pickups_init :: proc(s: ^State) {
 	s.next_shield = SHIELD_FIRST
 }
 
+schedule_shield :: proc(s: ^State) {
+	s.next_shield = s.run_time + rand.float32_range(SHIELD_EVERY[0], SHIELD_EVERY[1])
+}
+
 pickup_r_h :: proc(s: ^State) -> f32 { return PICKUP_R * shorter(s) }
 
 // Called right after a mine spawns: maybe put a pickup beside it.
@@ -74,7 +79,7 @@ maybe_spawn_pickup :: proc(s: ^State, m: ^Mine) {
 	switch {
 	case !s.shield && s.run_time >= s.next_shield:
 		kind = .Shield
-		s.next_shield = s.run_time + rand.float32_range(SHIELD_EVERY[0], SHIELD_EVERY[1])
+		schedule_shield(s)
 	case s.run_time >= s.next_bonus:
 		kind = .Bonus
 		s.next_bonus = s.run_time + rand.float32_range(BONUS_EVERY[0], BONUS_EVERY[1])

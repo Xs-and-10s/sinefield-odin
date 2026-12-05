@@ -22,8 +22,8 @@ free_drums :: proc(d: ^game.Drums) {
 	free(d)
 }
 
-// Mid-ramp, so every layer has something to play.
-busy :: game.Drum_Source{playing = true, density = 0.9, speed = 0.8}
+// Top speed, so every layer plays: sections, fills, tremolo, ambient.
+busy :: game.Drum_Source{playing = true, density = 1, speed = 1}
 
 @(test)
 drums_rewind_replays_exactly :: proc(t: ^testing.T) {
@@ -31,7 +31,7 @@ drums_rewind_replays_exactly :: proc(t: ^testing.T) {
 	defer free_drums(d)
 	game.drums_update(d, busy)
 	N :: 2048
-	for _ in 0 ..< 5 * game.AUDIO_RATE do game.drums_sample(d, 0)
+	for _ in 0 ..< 17 * game.AUDIO_RATE do game.drums_sample(d, 0) // into the break and big fill
 	first: [N]f32
 	for &v in first do v = game.drums_sample(d, 0)
 	game.drums_rewind(d, N)
@@ -94,7 +94,7 @@ drums_stay_out_of_the_tone_band :: proc(t: ^testing.T) {
 	d := new_drums()
 	defer free_drums(d)
 	game.drums_update(d, busy)
-	x := make([]f32, 8 * game.AUDIO_RATE)
+	x := make([]f32, 24 * game.AUDIO_RATE) // a whole 8-bar section
 	defer delete(x)
 	for &v in x do v = game.drums_sample(d, 0)
 	band, below: f32

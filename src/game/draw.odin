@@ -110,6 +110,7 @@ draw :: proc(s: ^State, r: ^sdl.Renderer) {
 
 	draw_mines(s, r, fw, fh, ox, oy)
 	draw_pickups(s, r, fw, fh, ox, oy)
+	draw_ghosts(s, r, fw, fh, ox, oy)
 	draw_explosions(s, r, fw, fh, ox, oy)
 
 	// The sineball, glowing briefly at each peak and trough so you can read
@@ -290,6 +291,11 @@ draw_hud :: proc(s: ^State, r: ^sdl.Renderer, fw, fh: f32) {
 		// visible. It bumps up for a moment on every point.
 		scale := math.round(base * (1 + 0.3 * s.score_pop))
 		text(r, sx + margin, sy + margin, scale, fmt.tprintf("%d", total_score(s)), WHITE)
+		if s.mode == .Daily && s.ghost_count > 0 {
+			place, field := daily_place(s)
+			text(r, sx + margin, sy + margin + base * line * 1.6, small,
+				fmt.tprintf("%s OF %d", ordinal(place), field), SKY_BLUE)
+		}
 
 	case .Dead:
 		text(r, sx + margin, sy + margin, base, fmt.tprintf("%d", total_score(s)), WHITE)
@@ -297,26 +303,133 @@ draw_hud :: proc(s: ^State, r: ^sdl.Renderer, fw, fh: f32) {
 	}
 }
 
-// The start screen's SOLO and RACE buttons. SOLO breathes gently to invite a
-// tap; RACE is dim, and shakes and lights up COMING SOON when tapped.
+// The Daily Race results: your distance, your place today, and the top runs.
+draw_daily_results :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, cx, y0, mid, small, line, appear: f32) {
+	y := y0
+	centered(r, cx, y, mid, fmt.tprintf("%d M", meters(s.run_distance)), WHITE, appear)
+	y += mid * line * 1.6
+	centered(r, cx, y, small, fmt.tprintf("SCORE %d", total_score(s)), SKY_BLUE, appear * 0.8)
+	y += small * line * 2
+
+	switch s.submit_state {
+	case .None, .Sending:
+		centered(r, cx, y, small, "SAVING...", SKY_BLUE, appear * (0.5 + 0.5 * math.sin(f32(s.fx_time) * 8)))
+	case .Failed:
+		centered(r, cx, y, small, "OFFLINE: NOT SAVED", RED, appear)
+	case .Saved:
+		if s.board_rank > 0 {
+			centered(r, cx, y, small, fmt.tprintf("%s OF %d TODAY", ordinal(s.board_rank), s.board_total), SKY_BLUE, appear)
+		}
+		y += small * line * 2
+		for &e, i in s.board[:s.board_count] {
+			name := string(e.name[:e.name_len])
+			row := fmt.tprintf("%d %-14s %5d M", i + 1, name, meters(e.distance))
+			col := e.me ? WHITE : GHOST_COLORS[e.color % len(GHOST_COLORS)]
+			centered(r, cx, y, small, row, col, appear * (e.me ? 1 : 0.8))
+			y += small * line * 1.5
+		}
+	}
+
+	if s.dead_time >= RESTART_DELAY {
+		blink := 0.55 + 0.45 * math.sin(f32(s.fx_time) * 5)
+		centered(r, cx, fh * 0.72, mid, "TAP TO RETRY", WHITE, blink * appear)
+	}
+	draw_back_button(s, r, fw, fh, mid, line, appear)
+}
+
+draw_back_button :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, mid, line, appear: f32) {
+	if s.dead_time < RESTART_DELAY do return
+	border := max(math.round(min(fw, fh) * 0.005), 2)
+	b := menu_button_rect(s, .Back)
+	draw_button(r, b, fw, fh, border, WHITE, 0.04 * appear, 0.5 * appear, 0)
+	button_label(r, b, fw, fh, mid, line, "MENU", WHITE, 0.8 * appear, 0)
+}
+
+// The start screen: SOLO breathes gently to invite a tap; DAILY RACE says
+// when it's connecting or offline; RACE is dim, and shakes and lights up
+// COMING SOON when tapped.
 draw_menu :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, mid, small, line: f32) {
 	border := max(math.round(min(fw, fh) * 0.006), 2)
+	breathe := 0.5 + 0.5 * math.sin(f32(s.fx_time) * 3)
 
 	solo := menu_button_rect(s, .Solo)
-	breathe := 0.5 + 0.5 * math.sin(f32(s.fx_time) * 3)
 	draw_button(r, solo, fw, fh, border, WHITE, 0.06 + 0.06 * breathe, 0.75 + 0.25 * breathe, 0)
 	button_label(r, solo, fw, fh, mid, line, "SOLO", WHITE, 1, 0)
+
+	daily := menu_button_rect(s, .Daily)
+	label := "DAILY RACE"
+	alpha: f32 = 1
+	switch {
+	case s.daily_wait > 0:
+		label = "CONNECTING"
+		alpha = 0.5 + 0.5 * math.sin(f32(s.fx_time) * 8)
+	case s.offline > 0:
+		label = "OFFLINE"
+	}
+	col := s.offline > 0 && s.daily_wait == 0 ? RED : SKY_BLUE
+	draw_button(r, daily, fw, fh, border, col, 0.06, 0.8, 0)
+	button_label(r, daily, fw, fh, mid, line, label, col, alpha, 0)
 
 	race := menu_button_rect(s, .Race)
 	n := s.race_nudge
 	shake := n * n * math.sin(f32(s.fx_time) * 60) * border * 3
-	draw_button(r, race, fw, fh, border, SKY_BLUE, 0.03, 0.35 + 0.5 * n, shake)
-	button_label(r, race, fw, fh, mid, line, "RACE", SKY_BLUE, 0.45 + 0.55 * n, shake)
+	draw_button(r, race, fw, fh, border, SKY_BLUE, 0.03, 0.3 + 0.5 * n, shake)
+	button_label(r, race, fw, fh, mid, line, "RACE", SKY_BLUE, 0.4 + 0.6 * n, shake)
 
-	soon_y := race[3] * fh + small * line * 0.9
-	centered(r, fw / 2, soon_y, small, "COMING SOON", SKY_BLUE, 0.5 + 0.5 * n)
-	centered(r, fw / 2, soon_y + small * line * 2.2, small, "DRAG TO STEER", WHITE, 0.45)
+	soon_y := race[3] * fh + small * line * 0.8
+	centered(r, fw / 2, soon_y, small, "COMING SOON", SKY_BLUE, 0.45 + 0.55 * n)
+	centered(r, fw / 2, soon_y + small * line * 2, small, "DRAG TO STEER", WHITE, 0.4)
 }
+
+// Other players' runs: translucent balls at your x, at the height they were
+// when they had come this far. A ring marks where each one blew up.
+draw_ghosts :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, ox, oy: f32) {
+	if s.phase == .Ready do return
+	half := ball_half_h(s) * fh
+	fade: f32 = s.phase == .Dead ? max(1 - s.dead_time * 1.5, 0) : 1
+	x := BALL_X * fw + ox
+	for &g in s.ghosts[:s.ghost_count] {
+		c := GHOST_COLORS[g.color]
+		if g.popped == 0 {
+			if fade <= 0 do continue
+			y := ghost_y(&g, s.run_distance) * fh + oy
+			sdl.SetRenderDrawColorFloat(r, c.r, c.g, c.b, 0.3 * fade)
+			square(r, x, y, half)
+			square_outline(r, x, y, half, max(half * 0.25, 2), {c.r, c.g, c.b, 0.9 * fade})
+		} else if g.popped < GHOST_POP_TIME {
+			t := g.popped / GHOST_POP_TIME
+			y := ghost_y(&g, g.distance) * fh + oy
+			// The ghost is left behind where it blew up, scrolling away.
+			gx := x - (s.run_distance - g.distance) * fw
+			radius := half * (1.5 + 4 * t)
+			ring(r, gx, y, radius * 0.8, radius, {c.r, c.g, c.b, 0.7 * (1 - t)})
+		}
+	}
+}
+
+// Your place among the ghosts still racing, counting yourself: 1 = in front.
+daily_place :: proc(s: ^State) -> (place, field: int) {
+	place = 1
+	for &g in s.ghosts[:s.ghost_count] {
+		if g.distance > s.run_distance do place += 1
+	}
+	return place, s.ghost_count + 1
+}
+
+ordinal :: proc(n: int) -> string {
+	suffix := "TH"
+	if n % 100 < 11 || n % 100 > 13 {
+		switch n % 10 {
+		case 1: suffix = "ST"
+		case 2: suffix = "ND"
+		case 3: suffix = "RD"
+		}
+	}
+	return fmt.tprintf("%d%s", n, suffix)
+}
+
+// Distance in "meters" for people: one screen width is 10 m.
+meters :: proc(d: f32) -> int { return int(math.round(d * 10)) }
 
 draw_button :: proc(r: ^sdl.Renderer, rect: [4]f32, fw, fh, border: f32, col: [3]f32, fill, edge, dx: f32) {
 	x, y := rect[0] * fw + dx, rect[1] * fh
@@ -370,6 +483,10 @@ draw_game_over :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, cx, big, mid, small,
 	y := title_y
 	centered(r, cx, y, big, "GAME OVER", RED, appear)
 	y += fit("GAME OVER", big, fw) * line * 1.8
+	if s.mode == .Daily {
+		draw_daily_results(s, r, fw, fh, cx, y, mid, small, line, appear)
+		return
+	}
 	centered(r, cx, y, mid, fmt.tprintf("SCORE %d", total_score(s)), WHITE, appear)
 	y += mid * line * 1.6
 	if s.chain > 0 || s.bonus > 0 {
@@ -395,6 +512,7 @@ draw_game_over :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, cx, big, mid, small,
 		blink := 0.55 + 0.45 * math.sin(f32(s.fx_time) * 5)
 		centered(r, cx, fh * 0.64, mid, "TAP TO RETRY", WHITE, blink * appear)
 	}
+	draw_back_button(s, r, fw, fh, mid, line, appear)
 }
 
 quad :: proc(r: ^sdl.Renderer, p0, p1, p2, p3: [2]f32, col: sdl.FColor) {

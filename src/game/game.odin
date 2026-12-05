@@ -12,6 +12,7 @@ point. Touch a mine and both explode, along with any mines the blast reaches.
 Files in this package:
 
 	game.odin       state, input, the per-frame update
+	ghosts.odin     Daily Race: recording your path, replaying other players'
 	minefield.odin  difficulty ramp, fair mine spawning, scoring, collisions
 	fx.odin         explosions, chain reactions, particles, shake, hit-stop
 	pickups.odin    +5 bonuses and shields
@@ -63,6 +64,38 @@ Trail_Sample :: struct {
 	y:        f32,
 }
 
+Mode :: enum {
+	Solo,
+	Daily, // today's shared seed, racing other players' ghosts
+}
+
+// What the game wants from the network. The app reads this each frame, acts,
+// and sets it back to .None. The game never talks to the network itself.
+Net_Request :: enum {
+	None,
+	Start_Daily, // get today's seed and ghosts, then call begin_daily
+	Submit_Run,  // send this run: daily_day, run_distance, total_score, recorded_path
+}
+
+Submit_State :: enum {
+	None,
+	Sending,
+	Saved,
+	Failed,
+}
+
+NET_TIMEOUT :: 8.0 // seconds to wait for the server before saying OFFLINE
+MAX_BOARD   :: 5
+
+// A line of today's standings, for the results card.
+Board_Entry :: struct {
+	name:     [GHOST_NAME]u8,
+	name_len: int,
+	distance: f32,
+	color:    u8,
+	me:       bool,
+}
+
 Phase :: enum {
 	Ready,   // the ball bobs, "tap to start"; no mines yet
 	Playing,
@@ -86,6 +119,17 @@ State :: struct {
 	settings_dirty: bool, // the app saves and clears this
 	mute_button:    [4]f32, // x0, y0, x1, y1 in 0..1, set by draw
 	race_nudge:     f32,    // 1 right after RACE is tapped, fading to 0: "coming soon"
+
+	mode:         Mode,
+	net_request:  Net_Request,
+	daily_day:    u32, // days since 1970 (UTC) of the race being played
+	daily_wait:   f32, // > 0 while waiting for the server: seconds waited
+	offline:      f32, // 1 right after the network failed, fading to 0
+	submit_state: Submit_State,
+	board:        [MAX_BOARD]Board_Entry,
+	board_count:  int,
+	board_rank:   int, // your place today, 1 = first; 0 if unknown
+	board_total:  int, // runs today
 
 	center:        f32, // current center line height, 0..1
 	center_target: f32, // where it is heading
@@ -114,12 +158,15 @@ State :: struct {
 	using fx:      Fx,
 	using pickups: Pickups,
 	using background: Background,
+	using daily:   Daily,
 }
 
 Menu_Button :: enum {
 	None,
 	Solo,
+	Daily,
 	Race,
+	Back, // the game-over card's MENU button
 }
 
 // A start-screen button's rectangle, x0, y0, x1, y1 in 0..1. Computed from
@@ -128,15 +175,28 @@ menu_button_rect :: proc(s: ^State, b: Menu_Button) -> [4]f32 {
 	if b == .None do return {}
 	portrait := s.aspect < 1
 	w_h: f32 = portrait ? 0.62 * s.aspect : 0.45 // width in height units
+	h: f32 = portrait ? 0.07 : 0.11
+	cy: f32 = portrait ? 0.60 : 0.47
+	#partial switch b {
+	case .Daily: cy += h * 1.3
+	case .Race:  cy += h * 2.6
+	case .Back:
+		w_h *= 0.6
+		cy = portrait ? 0.80 : 0.86
+	}
 	w := w_h / s.aspect
-	h: f32 = portrait ? 0.075 : 0.12
-	cy: f32 = portrait ? 0.66 : 0.58
-	if b == .Race do cy += h * 1.35
 	return {0.5 - w / 2, cy - h / 2, 0.5 + w / 2, cy + h / 2}
 }
 
+// The button under (x, y) among those on screen in this phase.
 menu_button_at :: proc(s: ^State, x, y: f32) -> Menu_Button {
-	for b in Menu_Button {
+	shown: bit_set[Menu_Button]
+	switch s.phase {
+	case .Ready:   shown = {.Solo, .Daily, .Race}
+	case .Dead:    shown = {.Back}
+	case .Playing: shown = {}
+	}
+	for b in shown {
 		r := menu_button_rect(s, b)
 		if r[2] > r[0] && x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3] do return b
 	}
@@ -157,19 +217,33 @@ touch_down :: proc(s: ^State, id: u64, x, y: f32) {
 	} else if s.phase == .Ready {
 		// The start screen: SOLO starts, RACE isn't ready yet, and a finger
 		// anywhere else steers the bobbing ball, just to play with it.
-		switch menu_button_at(s, x, y) {
+		#partial switch menu_button_at(s, x, y) {
 		case .Solo:
-			start_solo(s)
-			passive = true
+			if s.daily_wait == 0 {
+				s.mode = .Solo
+				start_solo(s)
+				passive = true
+			}
+		case .Daily:
+			request_daily(s)
+			ui = true
 		case .Race:
 			s.race_nudge = 1
 			ui = true
-		case .None:
 		}
 	} else if s.phase == .Dead && s.dead_time >= RESTART_DELAY {
-		restart(s)
-		start_solo(s)
-		passive = true
+		if menu_button_at(s, x, y) == .Back {
+			back_to_menu(s)
+			ui = true
+		} else if s.mode == .Daily {
+			restart(s)
+			request_daily(s)
+			ui = true
+		} else {
+			restart(s)
+			start_solo(s)
+			passive = true
+		}
 	}
 	for &t in s.touches {
 		if !t.active {
@@ -252,7 +326,58 @@ restart :: proc(s: ^State) {
 	s.settings, s.settings_dirty = keep.settings, keep.settings_dirty
 	s.aspect, s.mute_button = keep.aspect, keep.mute_button
 	s.fx_time = keep.fx_time
+	// Daily Race: keep the ghosts and standings for the retry.
+	s.mode, s.daily_day = keep.mode, keep.daily_day
+	s.ghosts, s.ghost_count = keep.ghosts, keep.ghost_count
+	s.board, s.board_count = keep.board, keep.board_count
+	s.board_rank, s.board_total = keep.board_rank, keep.board_total
 	init(s)
+}
+
+// A Daily Race run just ended: ask the app to send it.
+hand_in_run :: proc(s: ^State) {
+	if s.mode == .Daily && s.phase == .Dead && s.submit_state == .None {
+		s.submit_state = .Sending
+		s.net_request = .Submit_Run
+	}
+}
+
+// Leaves a game over for the start screen.
+back_to_menu :: proc(s: ^State) {
+	clear_ghosts(s)
+	restart(s)
+	s.mode = .Solo
+	s.board_count, s.board_rank, s.board_total = 0, 0, 0
+}
+
+// Asks the app for today's race; begin_daily or daily_failed answers.
+request_daily :: proc(s: ^State) {
+	if s.daily_wait > 0 do return
+	s.net_request = .Start_Daily
+	s.daily_wait = 0.001
+}
+
+// The app has today's seed (and has set the ghosts): go.
+begin_daily :: proc(s: ^State, day: u32, seed: u64) {
+	s.daily_wait = 0
+	s.mode = .Daily
+	s.daily_day = day
+	s.submit_state = .None
+	for &g in s.ghosts do g.popped = 0
+	start_run(s, seed)
+}
+
+// No server: say so and stay on the start screen.
+daily_failed :: proc(s: ^State) {
+	s.daily_wait = 0
+	s.net_request = .None
+	s.offline = 1
+}
+
+// Today's standings, after a run was saved (or whenever they change).
+set_board :: proc(s: ^State, entries: []Board_Entry, rank, total: int) {
+	s.board_count = copy(s.board[:], entries)
+	s.board_rank, s.board_total = rank, total
 }
 
 init :: proc(s: ^State) {
@@ -270,6 +395,7 @@ start_run :: proc(s: ^State, seed: u64) {
 	if !s.initialized do init(s)
 	s.phase = .Playing
 	s.run_time = 0
+	s.path_len = 0
 	minefield_start(s, seed)
 }
 
@@ -288,7 +414,14 @@ update :: proc(s: ^State, dt: f64) {
 	if !s.initialized do init(s)
 	s.fx_time += dt
 	s.race_nudge = max(s.race_nudge - f32(dt) * 1.5, 0)
+	s.offline = max(s.offline - f32(dt) * 0.5, 0)
+	if s.daily_wait > 0 {
+		s.daily_wait += f32(dt)
+		if s.daily_wait > NET_TIMEOUT do daily_failed(s)
+	}
 	fx_update_realtime(s, f32(dt))
+
+	hand_in_run(s) // the ball can explode in fx_update_realtime, mid hit-stop
 
 	// Hit-stop: the whole world freezes for a few frames on impact.
 	if s.hitstop > 0 {
@@ -318,11 +451,17 @@ update :: proc(s: ^State, dt: f64) {
 		s.speed *= math.exp(-DEATH_BRAKE * wdt) // the world coasts to a stop
 	}
 	s.distance += s.speed * wdt
-	if s.phase == .Playing do s.run_distance += s.speed * wdt
+	if s.phase == .Playing {
+		s.run_distance += s.speed * wdt
+		record_path(s)
+	}
 
 	minefield_update(s, wdt)
 	pickups_update(s, wdt)
 	fx_update(s, wdt)
+	ghosts_update(s, wdt)
+
+	hand_in_run(s)
 
 	// Drop a shadow at fixed time steps, so spacing doesn't depend on frame rate.
 	if s.phase != .Dead && s.time >= s.next_shadow {

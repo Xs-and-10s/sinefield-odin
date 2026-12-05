@@ -225,3 +225,86 @@ start_screen_buttons :: proc(t: ^testing.T) {
 		testing.expect(t, s.phase == .Playing, "SOLO should start the game")
 	}
 }
+
+// Plays a lane-following bot for `seconds` on a seed and returns its path.
+bot_path :: proc(seed: u64, seconds: f32, frame_dt: proc(i: int) -> f64) -> []u8 {
+	s := new_state(393.0 / 852.0, seed)
+	defer free(s)
+	s.next_shield = 1e9
+	for i := 0; s.run_time < seconds && s.phase == .Playing; i += 1 {
+		if y, ok := bot_target(s); ok do game.touch_move(s, 1, 0.8, y)
+		game.update(s, frame_dt(i))
+	}
+	return slice.clone(game.recorded_path(s))
+}
+
+@(test)
+ghost_replays_the_recorded_run :: proc(t: ^testing.T) {
+	// Same frame times both ways, so any gap is the recording, not the bot.
+	path := bot_path(9, 30, steady_60)
+	defer delete(path)
+	testing.expectf(t, len(path) > 400, "only %d samples in 30 s", len(path))
+
+	s := new_state(393.0 / 852.0, 9)
+	defer free(s)
+	defer game.clear_ghosts(s)
+	s.next_shield = 1e9
+	game.set_ghost(s, 0, "Teal Comet", 1, f32(len(path)) * game.PATH_STEP, path)
+	worst, total: f32
+	frames := 0
+	for s.run_time < 29 && s.phase == .Playing {
+		if y, ok := bot_target(s); ok do game.touch_move(s, 1, 0.8, y)
+		game.update(s, DT)
+		gap := abs(game.ghost_y(&s.ghosts[0], s.run_distance) - game.ball_y(s))
+		worst = max(worst, gap)
+		total += gap
+		frames += 1
+	}
+	mean := total / f32(frames)
+	fmt.printfln("ghost vs replay: %.4f mean, %.4f worst gap, in screen heights", mean, worst)
+	// The ghost sits on the ball, give or take one quantization step (0.004)
+	// and the straight line between samples, which cuts corners a little
+	// when the bot snaps to a new lane far faster than a thumb would.
+	testing.expectf(t, mean < 0.004, "ghost is %.4f screen heights off the replay on average", mean)
+	testing.expectf(t, worst < 0.03, "ghost drifted %.3f screen heights from the replay", worst)
+}
+
+@(test)
+daily_race_flow :: proc(t: ^testing.T) {
+	s := new(game.State)
+	defer free(s)
+	defer game.clear_ghosts(s)
+	s.aspect = 393.0 / 852.0
+	game.update(s, DT)
+
+	daily := game.menu_button_rect(s, .Daily)
+	game.touch_down(s, 1, (daily[0] + daily[2]) / 2, (daily[1] + daily[3]) / 2)
+	game.touch_up(s, 1)
+	testing.expect(t, s.net_request == .Start_Daily, "DAILY RACE should ask for today's race")
+	testing.expect(t, s.daily_wait > 0 && s.phase == .Ready, "should wait on the start screen")
+	s.net_request = .None // the app took it
+
+	ghost := [?]u8{128, 128, 128}
+	game.set_ghost(s, 0, "Amber Nova", 2, 0.05, ghost[:])
+	game.begin_daily(s, 20_000, 42)
+	testing.expect(t, s.phase == .Playing && s.mode == .Daily && s.seed == 42, "begin_daily should start the run")
+
+	// Stand still until something hits.
+	for _ in 0 ..< 60 * 60 {
+		game.update(s, DT)
+		if s.phase == .Dead do break
+	}
+	testing.expect(t, s.phase == .Dead, "standing still should die")
+	testing.expect(t, s.ghosts[0].popped > 0, "the ghost that died at 0.05 should have popped")
+	testing.expect(t, s.net_request == .Submit_Run && s.submit_state == .Sending, "a finished run should be sent")
+	path := game.recorded_path(s)
+	expected := int(s.run_distance / game.PATH_STEP) + 1
+	testing.expectf(t, abs(len(path) - expected) <= 1, "path has %d samples, expected %d", len(path), expected)
+
+	// No answer from the server: the start screen says OFFLINE.
+	game.back_to_menu(s)
+	testing.expect(t, s.ghost_count == 0 && s.mode == .Solo, "MENU should clear the race")
+	game.request_daily(s)
+	for _ in 0 ..< int(game.NET_TIMEOUT * 60) + 5 do game.update(s, DT)
+	testing.expect(t, s.daily_wait == 0 && s.offline > 0, "a silent server should show OFFLINE")
+}

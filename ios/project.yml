@@ -53,9 +53,10 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.xsand10s.sinefield
         TARGETED_DEVICE_FAMILY: "1,2"     # iPhone and iPad
-        # Link the Odin library the pre-build script just made.
+        # Link the Odin library and the Rust network bridge that the
+        # pre-build script just made. The bridge uses Apple's TLS (Security).
         LIBRARY_SEARCH_PATHS: "$(SRCROOT)/../build/ios/$(PLATFORM_NAME)"
-        OTHER_LDFLAGS: "-lsinefield"
+        OTHER_LDFLAGS: "-lsinefield -lsinefield_bridge -framework Security -framework SystemConfiguration"
         # The pre-build script writes to ../build, outside the sandbox.
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         # One arch per platform keeps the Odin build simple.

@@ -81,6 +81,8 @@ draw :: proc(s: ^State, r: ^sdl.Renderer) {
 	sdl.SetRenderDrawColorFloat(r, 0.04, 0.05, 0.12, 1)
 	sdl.RenderClear(r)
 
+	draw_background(s, r, fw, fh, ox, oy, false)
+
 	// Center line.
 	when SHOW_CENTER {
 		if s.phase != .Dead {
@@ -107,6 +109,7 @@ draw :: proc(s: ^State, r: ^sdl.Renderer) {
 	}
 
 	draw_mines(s, r, fw, fh, ox, oy)
+	draw_pickups(s, r, fw, fh, ox, oy)
 	draw_explosions(s, r, fw, fh, ox, oy)
 
 	// The sineball, glowing briefly at each peak and trough so you can read
@@ -122,9 +125,16 @@ draw :: proc(s: ^State, r: ^sdl.Renderer) {
 			}
 			sdl.SetRenderDrawBlendMode(r, sdl.BLENDMODE_BLEND)
 		}
-		sdl.SetRenderDrawColorFloat(r, 1, 1, 1, 1)
-		square(r, bx, by, half)
+		// Blink while invulnerable after a shield pops.
+		blink := s.invulnerable > 0 && math.mod(s.fx_time, 0.12) < 0.06
+		if !blink {
+			sdl.SetRenderDrawColorFloat(r, 1, 1, 1, 1)
+			square(r, bx, by, half)
+		}
+		if s.shield do draw_shield(s, r, bx, by, half)
 	}
+
+	draw_background(s, r, fw, fh, ox, oy, true)
 
 	// Flash.
 	if s.flash > 0 {
@@ -132,6 +142,7 @@ draw :: proc(s: ^State, r: ^sdl.Renderer) {
 		sdl.RenderFillRect(r, nil)
 	}
 
+	draw_popups(s, r, fw, fh, ox, oy)
 	draw_hud(s, r, fw, fh)
 	sdl.RenderPresent(r)
 }
@@ -147,12 +158,11 @@ mine_pulse :: proc(s: ^State) -> f32 {
 }
 
 draw_mines :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, ox, oy: f32) {
-	half := mine_r_h(s) * fh
 	p := mine_pulse(s)
 	sdl.SetRenderDrawColorFloat(r, 1, 1 - 0.88 * p, 1 - 0.88 * p, 1)
 	for m in s.mines {
 		if !m.alive do continue
-		square(r, m.x * fw + ox, m.y * fh + oy, half)
+		square(r, m.x * fw + ox, m.y * fh + oy, m.half * fh)
 	}
 }
 
@@ -281,10 +291,10 @@ draw_hud :: proc(s: ^State, r: ^sdl.Renderer, fw, fh: f32) {
 		// Score, top-left: the right thumb steers, so the left side stays
 		// visible. It bumps up for a moment on every point.
 		scale := math.round(base * (1 + 0.3 * s.score_pop))
-		text(r, sx + margin, sy + margin, scale, fmt.tprintf("%d", s.score), WHITE)
+		text(r, sx + margin, sy + margin, scale, fmt.tprintf("%d", total_score(s)), WHITE)
 
 	case .Dead:
-		text(r, sx + margin, sy + margin, base, fmt.tprintf("%d", s.score + s.chain), WHITE)
+		text(r, sx + margin, sy + margin, base, fmt.tprintf("%d", total_score(s)), WHITE)
 		draw_game_over(s, r, fw, fh, cx, big, mid, small, line)
 	}
 }
@@ -317,11 +327,20 @@ draw_game_over :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, cx, big, mid, small,
 	y := title_y
 	centered(r, cx, y, big, "GAME OVER", RED, appear)
 	y += fit("GAME OVER", big, fw) * line * 1.8
-	centered(r, cx, y, mid, fmt.tprintf("SCORE %d", s.score + s.chain), WHITE, appear)
+	centered(r, cx, y, mid, fmt.tprintf("SCORE %d", total_score(s)), WHITE, appear)
 	y += mid * line * 1.6
-	if s.chain > 0 {
-		centered(r, cx, y, small, fmt.tprintf("%d PASSED  +%d CHAIN", s.score, s.chain), SKY_BLUE, appear)
-		y += small * line * 1.8
+	if s.chain > 0 || s.bonus > 0 {
+		centered(r, cx, y, small, fmt.tprintf("%d PASSED", s.score), SKY_BLUE, appear)
+		y += small * line * 1.5
+		if s.chain > 0 {
+			centered(r, cx, y, small, fmt.tprintf("+%d CHAIN", s.chain), SKY_BLUE, appear)
+			y += small * line * 1.5
+		}
+		if s.bonus > 0 {
+			centered(r, cx, y, small, fmt.tprintf("+%d BONUS", s.bonus), SKY_BLUE, appear)
+			y += small * line * 1.5
+		}
+		y += small * line * 0.3
 	}
 	if s.prev_best > 0 && s.settings.best > s.prev_best {
 		centered(r, cx, y, small, "NEW BEST", SKY_BLUE, appear)
@@ -378,5 +397,68 @@ draw_speaker :: proc(r: ^sdl.Renderer, x, y, size: f32, muted: bool) {
 		c := [2]f32{x + size * 0.48, cy}
 		arc(r, c, size * 0.22, w, -0.8, 0.8, col)
 		arc(r, c, size * 0.4, w, -0.8, 0.8, col)
+	}
+}
+
+// A square outline of thickness w, centred on (x, y).
+square_outline :: proc(r: ^sdl.Renderer, x, y, half, w: f32, col: sdl.FColor) {
+	thick_line(r, {x - half, y - half}, {x + half, y - half}, w, col)
+	thick_line(r, {x + half, y - half}, {x + half, y + half}, w, col)
+	thick_line(r, {x + half, y + half}, {x - half, y + half}, w, col)
+	thick_line(r, {x - half, y + half}, {x - half, y - half}, w, col)
+}
+
+diamond :: proc(r: ^sdl.Renderer, x, y, half: f32, col: sdl.FColor) {
+	quad(r, {x, y - half}, {x + half, y}, {x, y + half}, {x - half, y}, col)
+}
+
+draw_shield :: proc(s: ^State, r: ^sdl.Renderer, bx, by, half: f32) {
+	p := pickup_pulse(s)
+	grow := half * (2.0 + 0.25 * p)
+	square_outline(r, bx, by, grow, max(half * 0.3, 1.5), {SKY_BLUE.r, SKY_BLUE.g, SKY_BLUE.b, 0.65 + 0.3 * p})
+}
+
+// Pickups are sky blue and drawn as outlines or text, never filled white
+// squares, so they can't be mistaken for mines.
+draw_pickups :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, ox, oy: f32) {
+	rad := pickup_r_h(s) * fh
+	p := pickup_pulse(s)
+	line := f32(sdl.DEBUG_TEXT_FONT_CHARACTER_SIZE)
+	sky := sdl.FColor{SKY_BLUE.r, SKY_BLUE.g, SKY_BLUE.b, 1}
+	for pk in s.items {
+		if !pk.alive do continue
+		x, y := pk.x * fw + ox, pk.y * fh + oy
+		size := rad * (1 + 0.1 * p)
+
+		// A soft glow so it reads as "good thing".
+		sdl.SetRenderDrawBlendMode(r, sdl.BLENDMODE_ADD)
+		sdl.SetRenderDrawColorFloat(r, sky.r, sky.g, sky.b, 0.10 + 0.08 * p)
+		square(r, x, y, size * 1.5)
+		sdl.SetRenderDrawBlendMode(r, sdl.BLENDMODE_BLEND)
+
+		switch pk.kind {
+		case .Bonus:
+			// "+5" itself, as big as the pickup.
+			label := "+5"
+			scale := max(math.floor(size * 2 / text_width(label, 1)), 1)
+			text(r, x - text_width(label, scale) / 2, y - scale * line / 2, scale, label, SKY_BLUE)
+		case .Shield:
+			// The same outline the ball wears once it has a shield.
+			square_outline(r, x, y, size * 0.9, max(size * 0.18, 1.5), sky)
+			sdl.SetRenderDrawColorFloat(r, sky.r, sky.g, sky.b, 1)
+			square(r, x, y, size * 0.35)
+		}
+	}
+}
+
+draw_popups :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, ox, oy: f32) {
+	scale := font_scale(fh, 0.024)
+	line := f32(sdl.DEBUG_TEXT_FONT_CHARACTER_SIZE)
+	for pop in s.popups {
+		if !pop.alive do continue
+		t := pop.age / POPUP_LIFE
+		x := pop.x * fw + ox
+		y := pop.y * fh + oy - ease_out(t) * fh * 0.05 // drifts up
+		text(r, x - text_width(pop.text, scale) / 2, y - scale * line / 2, scale, pop.text, SKY_BLUE, 1 - t * t)
 	}
 }

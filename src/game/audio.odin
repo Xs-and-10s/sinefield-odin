@@ -72,6 +72,9 @@ BOOM_SECONDS :: 1.4
 
 Sfx_Kind :: enum {
 	Boom,
+	Chime,        // +5: two quick rising square blips
+	Shield_Up,    // a rising triangle sweep
+	Shield_Break, // a bright crack and a falling sweep
 }
 
 Sfx :: struct {
@@ -81,6 +84,7 @@ Sfx :: struct {
 }
 
 Voice :: struct {
+	kind:   Sfx_Kind,
 	pos:    f32, // read position in the sample, fractional
 	rate:   f32,
 	gain:   f32,
@@ -89,7 +93,7 @@ Voice :: struct {
 
 Audio :: struct {
 	stream: ^sdl.AudioStream,
-	boom:   []f32,
+	samples: [Sfx_Kind][]f32,
 	voices: [MAX_VOICES]Voice,
 
 	wave:       Tone_Wave,
@@ -103,7 +107,10 @@ Audio :: struct {
 
 // Returns false if there's no audio device; the game runs silently then.
 audio_init :: proc(a: ^Audio) -> bool {
-	a.boom = make_boom()
+	a.samples[.Boom] = make_boom()
+	a.samples[.Chime] = make_chime()
+	a.samples[.Shield_Up] = make_sweep(440, 1320, 0.22, .Triangle, 0.5)
+	a.samples[.Shield_Break] = make_shield_break()
 	a.tone_freq = TONE_LOW
 	a.wave = TONE_WAVE
 	spec := sdl.AudioSpec{format = .F32, channels = 1, freq = AUDIO_RATE}
@@ -115,7 +122,7 @@ audio_init :: proc(a: ^Audio) -> bool {
 
 audio_quit :: proc(a: ^Audio) {
 	if a.stream != nil do sdl.DestroyAudioStream(a.stream)
-	delete(a.boom)
+	for buf in a.samples do delete(buf)
 	a^ = {}
 }
 
@@ -156,6 +163,56 @@ make_boom :: proc() -> []f32 {
 		peak = max(peak, abs(v))
 	}
 	if peak > 0 do for &v in out do v *= 0.9 / peak
+	return out
+}
+
+// Two short square blips, a fifth apart: a classic pickup.
+make_chime :: proc() -> []f32 {
+	BLIP :: 0.07
+	n := int(2 * BLIP * AUDIO_RATE)
+	out := make([]f32, n)
+	phase: f32
+	for i in 0 ..< n {
+		t := f32(i) / AUDIO_RATE
+		freq: f32 = t < BLIP ? 988 : 1480
+		local := t < BLIP ? t : t - BLIP
+		dt := freq / AUDIO_RATE
+		phase += dt
+		if phase >= 1 do phase -= 1
+		env := math.exp(-local * 18) * min(local / 0.002, 1)
+		out[i] = oscillator(.Square, phase, dt) * env * 0.5
+	}
+	return out
+}
+
+// A pitch sweep from f0 to f1 Hz over `seconds`.
+make_sweep :: proc(f0, f1, seconds: f32, wave: Tone_Wave, gain: f32) -> []f32 {
+	n := int(seconds * AUDIO_RATE)
+	out := make([]f32, n)
+	phase: f32
+	for i in 0 ..< n {
+		u := f32(i) / f32(n)
+		freq := f0 * math.pow(f1 / f0, u)
+		dt := freq / AUDIO_RATE
+		phase += dt
+		if phase >= 1 do phase -= 1
+		env := min(u / 0.02, 1) * (1 - u)
+		out[i] = oscillator(wave, phase, dt) * env * gain
+	}
+	return out
+}
+
+// Glass-like: a burst of bright noise over a falling square sweep.
+make_shield_break :: proc() -> []f32 {
+	out := make_sweep(1760, 220, 0.35, .Square, 0.35)
+	prev: f32
+	for &v, i in out {
+		t := f32(i) / AUDIO_RATE
+		noise := rand.float32_range(-1, 1)
+		hp := noise - prev // crude high-pass: keep the sparkle, lose the rumble
+		prev = noise
+		v += hp * 0.35 * math.exp(-t * 25)
+	}
 	return out
 }
 
@@ -219,7 +276,7 @@ start_voice :: proc(a: ^Audio, e: Sfx) {
 		if !v.active { slot = i; break }
 		if v.gain < quietest { quietest = v.gain; slot = i }
 	}
-	a.voices[slot] = {rate = e.rate, gain = e.gain, active = true}
+	a.voices[slot] = {kind = e.kind, rate = e.rate, gain = e.gain, active = true}
 }
 
 // Fills a.buf; sample i is heard at game time t0 + i / AUDIO_RATE.
@@ -243,13 +300,14 @@ synth :: proc(a: ^Audio, src: Tone_Source, t0: f64, target_master: f32) {
 
 		for &voice in a.voices {
 			if !voice.active do continue
+			buf := a.samples[voice.kind]
 			i := int(voice.pos)
-			if i + 1 >= len(a.boom) {
+			if i + 1 >= len(buf) {
 				voice.active = false
 				continue
 			}
 			f := voice.pos - f32(i)
-			v += (a.boom[i] * (1 - f) + a.boom[i + 1] * f) * voice.gain
+			v += (buf[i] * (1 - f) + buf[i + 1] * f) * voice.gain
 			voice.pos += voice.rate
 		}
 

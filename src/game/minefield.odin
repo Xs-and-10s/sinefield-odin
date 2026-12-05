@@ -39,6 +39,7 @@ fair race also needs the same aspect (all recent iPhones are about 0.46).
 */
 package game
 
+import "core:log"
 import "core:math"
 import "core:math/rand"
 
@@ -49,7 +50,7 @@ MINE_R        :: 0.020 // half the side of a 1x mine, as a fraction of the short
 HIT_FORGIVE   :: 0.80  // collision size relative to the drawn size; near-misses feel good
 // A near miss: the ball got within this many ball half-sizes of a mine's
 // hit box as it went by (without touching). The drums react to it.
-NEAR_MISS     :: 1.5
+NEAR_MISS     :: 3.0
 PULSE_PERIOD  :: 1.1   // seconds between red pulses; every mine pulses together
 PULSE_WIDTH   :: 0.16  // fraction of the period spent going red and back
 
@@ -214,7 +215,10 @@ minefield_update :: proc(s: ^State, wdt: f32) {
 			m.scored = true
 			s.score += 1
 			s.score_pop = 1
-			if m.near do s.near_misses += 1
+			if m.near {
+				s.near_misses += 1
+				log.infof("near miss %d", s.near_misses) // in Xcode's console
+			}
 		}
 		// Square against square.
 		hit := m.half * HIT_FORGIVE

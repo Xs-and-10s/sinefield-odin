@@ -95,7 +95,10 @@ Drum_Hit :: struct {
 	start:  i64, // sample on the drum clock where it begins
 	gain:   f32,
 	active: bool,
+	choke:  i64, // drum-clock sample where it's damped (a near-miss dropout); 0 = never
 }
+
+DRUM_CHOKE :: 0.04 // seconds for a damped hit to fall silent
 
 MAX_DRUM_HITS :: 64
 // Hits are kept a little after they finish, in case a rewind needs them again.
@@ -222,7 +225,11 @@ drums_sample :: proc(d: ^Drums, duck: f32) -> f32 {
 			if i >= i64(len(buf)) + DRUM_KEEP_SAMPLES do h.active = false
 			continue
 		}
-		v += buf[i] * h.gain
+		g := h.gain
+		if h.choke > 0 && d.clock >= h.choke {
+			g *= max(1 - f32(d.clock - h.choke) / (DRUM_CHOKE * AUDIO_RATE), 0)
+		}
+		v += buf[i] * g
 	}
 	v += ambient_at(d.clock, ramp(d.src.speed, 0.85, 1)) * DRUM_AMBIENT
 	d.clock += 1
@@ -344,6 +351,8 @@ schedule_step :: proc(d: ^Drums, at: i64) {
 			// Near the end of a block, it runs into the block's own silence.
 			d.hold = min(hold, d.block_rhythm - local)
 			d.near_clock = d.clock
+			// Damp whatever is still ringing, so the silence is real.
+			for &h in d.hits do if h.active && h.start <= at && h.kind != .Roll do h.choke = at
 		}
 	}
 	if d.hold > 0 {

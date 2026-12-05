@@ -43,14 +43,14 @@ render :: proc(with_tone: bool) -> []f32 {
 	out := make([]f32, chunks * game.AUDIO_CHUNK)
 
 	score: f32
-	last_section := -1
+	last_block := -2
 	fill_names := [game.FILL_COUNT]string{"call and response", "stop-time", "rolling build", "three against four", "heavy and sparse"}
 	for c in 0 ..< chunks {
-		if with_tone && a.drums.in_sections && a.drums.sec_index != last_section {
-			last_section = a.drums.sec_index
-			fmt.printfln("%d:%04.1f  section %d: %d bars, %d of space, ends with %s",
+		if with_tone && a.drums.running && a.drums.block != last_block {
+			last_block = a.drums.block
+			fmt.printfln("%d:%04.1f  block %d: %d bars of rhythm, %.1f of silence, ends with %s",
 				int(f64(c) * chunk_s) / 60, math.mod(f64(c) * chunk_s, 60),
-				a.drums.sec_index, a.drums.sec_len, a.drums.sec_space, fill_names[a.drums.fill])
+				a.drums.block, a.drums.block_rhythm / 16, f32(a.drums.block_silence) / 16, fill_names[a.drums.fill])
 		}
 		t := f64(c) * chunk_s
 		alive := t < run_seconds

@@ -38,7 +38,7 @@ SHAKE_PX      :: 0.035 // max shake offset, as a fraction of screen height
 TRAUMA_DECAY  :: 1.6   // trauma lost per second
 FLASH_DECAY   :: 5.0   // flash lost per second
 
-RESTART_DELAY :: 1.0 // seconds after death before a tap restarts (your finger is probably still down)
+RESTART_DELAY :: 1.3 // seconds after death before a tap restarts (your finger is probably still down)
 
 Explosion :: struct {
 	x, y:   f32, // x in screen widths, y in screen heights
@@ -120,8 +120,9 @@ ball_hit :: proc(s: ^State, mine_index: int) {
 	}
 	detonate(s, mine_index, 0)
 
-	s.prev_best = s.best
-	s.best = max(s.best, s.score)
+	s.prev_best = s.settings.best
+	record_best(s)
+	play_sfx(s, .Boom, 1.0, 0.85) // the ball's own blast: louder and deeper
 }
 
 detonate :: proc(s: ^State, i: int, delay: f32) {
@@ -155,6 +156,7 @@ explosion_burst :: proc(s: ^State, e: ^Explosion) {
 	if !e.big {
 		add_trauma(s, 0.3)
 		s.flash = max(s.flash, 0.35)
+		play_sfx(s, .Boom, 0.6, rand.float32_range(0.95, 1.3))
 	}
 }
 
@@ -189,7 +191,7 @@ fx_update :: proc(s: ^State, wdt: f32) {
 					if s.phase == .Dead {
 						s.chain += CHAIN_BONUS
 						s.score_pop = 1
-						s.best = max(s.best, s.score + s.chain)
+						record_best(s)
 					}
 				}
 			}
@@ -211,4 +213,12 @@ fx_update :: proc(s: ^State, wdt: f32) {
 ease_out :: proc(x: f32) -> f32 {
 	t := clamp(x, 0, 1)
 	return 1 - (1 - t) * (1 - t) * (1 - t)
+}
+
+record_best :: proc(s: ^State) {
+	total := s.score + s.chain
+	if total > s.settings.best {
+		s.settings.best = total
+		s.settings_dirty = true
+	}
 }

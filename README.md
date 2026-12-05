@@ -16,7 +16,8 @@ constants (amplitude, frequency, lerp speed, `SHOW_CENTER`) are at the top of
 | `src/game/game.odin`         | Platform-agnostic game state, touch tracking, the per-frame update.     |
 | `src/game/minefield.odin`    | Difficulty ramp, fair mine spawning, scoring, collisions.               |
 | `src/game/fx.odin`           | Explosions, chain reactions, particles, shake, flash, hit-stop.         |
-| `src/game/draw.odin`         | Rendering and the HUD (score, game over).                               |
+| `src/game/draw.odin`         | Rendering and the HUD (score, mute button, start and game-over text).   |
+| `src/game/audio.odin`        | Procedural sound: explosion sample, ball tone, main-thread mixer.       |
 | `tests/sim/`                 | Headless simulation tests: fairness and chain-reaction frequency.       |
 | `ios/project.yml`            | XcodeGen spec for the iOS app target.                                   |
 | `ios/main.c`                 | Three-line C `main` that calls into the Odin library.                   |
@@ -78,10 +79,18 @@ If none is found it stops with a message saying what to install.
 
 ## Gameplay and tuning
 
-The sineball navigates through the minefield: it stays at a fixed x
-(`BALL_X`) and mines scroll in from the right. Each mine passed is a point.
-Touch one and both explode; any mine the blast reaches explodes too, and each
-chained mine adds a bonus point. Tap to retry after the game-over card shows.
+The game opens on "TAP TO START" with the ball already bobbing; the start tap
+doesn't steer (a finger only steers once it drags). The sineball navigates
+through the minefield: it stays at a fixed x (`BALL_X`) and mines scroll in
+from the right. Each mine passed is a point. Touch one and both explode; any
+mine the blast reaches explodes too, and each chained mine adds a bonus point.
+BOOM gives way to GAME OVER; tap to retry.
+
+Many mines are aimed at the ball's current height (when the lane allows), so
+standing still doesn't work. The ball glows at each peak and trough of its
+swing. Sound is all synthesized: a tone that rises as the ball goes up, and
+explosions. The speaker button (top right) mutes; the best score and mute
+setting are saved in SDL's pref folder.
 
 Difficulty ramps in two stages by time survived: mines get denser
 (`GAP_START` to `GAP_MIN` over `DENSITY_RAMP_SECONDS`), then the scroll speeds
@@ -98,7 +107,7 @@ swing and never places a mine in it. See the comment at the top of
 odin test tests/sim
 ```
 
-A bot that follows the hidden lane plays four minutes on 40 seeds in
+A bot that does nothing must die quickly (median under 12 s). A bot that follows the hidden lane plays four minutes on 40 seeds in
 portrait, landscape and iPad shapes and must never die. A second test dies on
 purpose at different times and prints how often chains happen. SDL3 has to be
 installed for it to link (no window opens).

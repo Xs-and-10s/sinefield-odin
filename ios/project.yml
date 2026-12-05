@@ -4,14 +4,14 @@
 name: Sinefield
 
 options:
-  bundleIdPrefix: com.example            # change before shipping
+  bundleIdPrefix: com.xsand10s
   deploymentTarget:
     iOS: "17.4"                           # Odin dev-2026-12 default minimum for iOS
   createIntermediateGroups: true
 
 settings:
   base:
-    DEVELOPMENT_TEAM: ""                  # your Apple team id, for device builds
+    DEVELOPMENT_TEAM: 7NZCR64534          # Apple team id, for device builds
 
 targets:
   Sinefield:
@@ -51,7 +51,7 @@ targets:
 
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.example.sinefield
+        PRODUCT_BUNDLE_IDENTIFIER: com.xsand10s.sinefield
         TARGETED_DEVICE_FAMILY: "1,2"     # iPhone and iPad
         # Link the Odin library the pre-build script just made.
         LIBRARY_SEARCH_PATHS: "$(SRCROOT)/../build/ios/$(PLATFORM_NAME)"

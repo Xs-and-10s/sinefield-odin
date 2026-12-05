@@ -1,0 +1,214 @@
+/*
+Explosions and game juice.
+
+When the ball touches a mine, in order:
+
+	hit-stop     the world freezes for HITSTOP seconds so the hit registers
+	flash        the screen flashes white and fades
+	shake        trauma-based: shake grows with trauma squared, trauma decays
+	slow-mo      time runs slow for a moment after the freeze, then recovers
+	explosions   an expanding shockwave ring, a hot core, and sparks
+	chains       any mine inside a growing blast radius detonates too
+
+The blast radius grows with intensity (how far into the difficulty ramp the
+run is). Early mines are far apart and blasts are small, so chains are rare.
+Late, mines are dense and blasts are big, so chains are expected. Each chained
+mine adds a bonus point to the final score.
+*/
+package game
+
+import "core:math"
+import "core:math/rand"
+
+MAX_EXPLOSIONS :: 64
+MAX_PARTICLES  :: 1024
+
+// Blast radius, as a fraction of the shorter screen side.
+BLAST_R_EARLY :: 0.14
+BLAST_R_LATE  :: 0.34
+BLAST_GROW    :: 0.20 // seconds for the shockwave to reach full radius
+BLAST_LIFE    :: 0.55 // seconds the ring and core stay visible
+CHAIN_DELAY   :: 0.05 // a beat between links so a chain reads as a ripple
+CHAIN_BONUS   :: 1    // points per chained mine; 0 turns the bonus off
+
+HITSTOP       :: 0.085 // seconds frozen on impact
+SLOWMO_TIME   :: 0.45  // seconds to recover from slow-mo after the freeze
+SLOWMO_SCALE  :: 0.25  // time speed at the start of slow-mo
+SHAKE_PX      :: 0.035 // max shake offset, as a fraction of screen height
+TRAUMA_DECAY  :: 1.6   // trauma lost per second
+FLASH_DECAY   :: 5.0   // flash lost per second
+
+RESTART_DELAY :: 1.0 // seconds after death before a tap restarts (your finger is probably still down)
+
+Explosion :: struct {
+	x, y:   f32, // x in screen widths, y in screen heights
+	age:    f32, // negative while waiting to go off (chain delay)
+	radius: f32, // full blast radius, height units
+	big:    bool, // the ball's own explosion
+	active: bool,
+}
+
+Particle :: struct {
+	x, y:   f32, // screen widths, screen heights
+	vx, vy: f32, // height units per second
+	life:   f32, // seconds remaining
+	max:    f32,
+	size:   f32, // half size, height units
+	white:  bool, // ball debris stays white; mine sparks run hot to red
+}
+
+Fx :: struct {
+	explosions: [MAX_EXPLOSIONS]Explosion,
+	particles:  [MAX_PARTICLES]Particle,
+	next_particle: int,
+	trauma:    f32,
+	flash:     f32,
+	hitstop:   f32,
+	slowmo:    f32, // 1 right after the freeze, falls to 0
+	score_pop: f32, // 1 when a point is scored, falls to 0; makes the score bump
+}
+
+time_scale :: proc(s: ^State) -> f32 {
+	return math.lerp(f32(1), f32(SLOWMO_SCALE), s.slowmo)
+}
+
+blast_radius :: proc(s: ^State) -> f32 {
+	return math.lerp(f32(BLAST_R_EARLY), f32(BLAST_R_LATE), s.intensity) * shorter(s)
+}
+
+// Screen shake offset in pixels, from smooth pseudo-noise so it rattles
+// rather than jitters.
+shake_offset :: proc(s: ^State, h: f32) -> (ox, oy: f32) {
+	amount := s.trauma * s.trauma * SHAKE_PX * h
+	t := f32(s.fx_time)
+	ox = amount * (math.sin(t * 61) * 0.6 + math.sin(t * 97 + 1.3) * 0.4)
+	oy = amount * (math.sin(t * 73 + 2.1) * 0.6 + math.sin(t * 113 + 0.7) * 0.4)
+	return
+}
+
+add_trauma :: proc(s: ^State, amount: f32) {
+	s.trauma = min(s.trauma + amount, 1)
+}
+
+// Things that decay in real time, even during hit-stop.
+fx_update_realtime :: proc(s: ^State, dt: f32) {
+	s.trauma = max(s.trauma - TRAUMA_DECAY * dt, 0)
+	s.flash = max(s.flash - FLASH_DECAY * dt, 0)
+	s.score_pop = max(s.score_pop - 4 * dt, 0)
+	if s.hitstop <= 0 {
+		s.slowmo = max(s.slowmo - dt / SLOWMO_TIME, 0)
+	}
+}
+
+ball_hit :: proc(s: ^State, mine_index: int) {
+	bx, by := f32(BALL_X), ball_y(s)
+
+	s.phase = .Dead
+	s.dead_time = 0
+	s.hitstop = HITSTOP
+	s.slowmo = 1
+	s.flash = 1
+	add_trauma(s, 0.9)
+
+	// The ball's own explosion: bigger, with white debris.
+	start_explosion(s, bx, by, 0, true)
+	for _ in 0 ..< 18 {
+		a := rand.float32() * math.TAU
+		v := rand.float32_range(0.25, 0.9)
+		emit(s, bx, by, math.cos(a) * v, math.sin(a) * v, rand.float32_range(0.5, 1.1),
+			ball_half_h(s) * rand.float32_range(0.35, 0.7), true)
+	}
+	detonate(s, mine_index, 0)
+
+	s.prev_best = s.best
+	s.best = max(s.best, s.score)
+}
+
+detonate :: proc(s: ^State, i: int, delay: f32) {
+	m := &s.mines[i]
+	if !m.alive do return
+	m.alive = false
+	start_explosion(s, m.x, m.y, -delay, false)
+}
+
+start_explosion :: proc(s: ^State, x, y, age: f32, big: bool) {
+	for &e in s.explosions {
+		if e.active do continue
+		r := blast_radius(s)
+		if big do r = max(r, BLAST_R_EARLY * 1.4 * shorter(s))
+		e = {x = x, y = y, age = age, radius = r, big = big, active = true}
+		if age >= 0 do explosion_burst(s, &e)
+		return
+	}
+}
+
+// Sparks and shake at the moment an explosion actually goes off.
+explosion_burst :: proc(s: ^State, e: ^Explosion) {
+	n := e.big ? 70 : 45
+	for _ in 0 ..< n {
+		a := rand.float32() * math.TAU
+		v := rand.float32_range(0.1, 1.0)
+		v = v * v * 1.6 // most sparks slow, a few fast
+		emit(s, e.x, e.y, math.cos(a) * v, math.sin(a) * v, rand.float32_range(0.25, 0.8),
+			mine_r_h(s) * rand.float32_range(0.12, 0.3), false)
+	}
+	if !e.big {
+		add_trauma(s, 0.3)
+		s.flash = max(s.flash, 0.35)
+	}
+}
+
+emit :: proc(s: ^State, x, y, vx, vy, life, size: f32, white: bool) {
+	s.particles[s.next_particle] = {x = x, y = y, vx = vx, vy = vy, life = life, max = life, size = size, white = white}
+	s.next_particle = (s.next_particle + 1) % MAX_PARTICLES
+}
+
+fx_update :: proc(s: ^State, wdt: f32) {
+	scroll := s.speed * wdt
+
+	for &e in s.explosions {
+		if !e.active do continue
+		was_waiting := e.age < 0
+		e.age += wdt
+		e.x -= scroll
+		if e.age < 0 do continue
+		if was_waiting do explosion_burst(s, &e)
+		if e.age > BLAST_LIFE {
+			e.active = false
+			continue
+		}
+		// Chain: any live mine the growing shockwave touches.
+		if e.age < BLAST_GROW {
+			r := e.radius * ease_out(e.age / BLAST_GROW) + mine_r_h(s)
+			for &m, i in s.mines {
+				if !m.alive do continue
+				dx := (m.x - e.x) * s.aspect
+				dy := m.y - e.y
+				if dx * dx + dy * dy < r * r {
+					detonate(s, i, CHAIN_DELAY)
+					if s.phase == .Dead {
+						s.chain += CHAIN_BONUS
+						s.score_pop = 1
+						s.best = max(s.best, s.score + s.chain)
+					}
+				}
+			}
+		}
+	}
+
+	drag := math.exp(-3.5 * wdt)
+	for &p in s.particles {
+		if p.life <= 0 do continue
+		p.life -= wdt
+		p.x += p.vx / s.aspect * wdt - scroll
+		p.y += p.vy * wdt
+		p.vx *= drag
+		p.vy *= drag
+		p.vy += 0.25 * wdt // a little gravity
+	}
+}
+
+ease_out :: proc(x: f32) -> f32 {
+	t := clamp(x, 0, 1)
+	return 1 - (1 - t) * (1 - t) * (1 - t)
+}

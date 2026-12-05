@@ -13,7 +13,11 @@ constants (amplitude, frequency, lerp speed, `SHOW_CENTER`) are at the top of
 |------------------------------|-------------------------------------------------------------------------|
 | `src/app.odin`               | SDL3 main callbacks: init, iterate, event, quit. Lifecycle and touch.   |
 | `src/entry.odin`             | Entry points: Odin `main` on desktop, exported `sinefield_main` on iOS. |
-| `src/game/game.odin`         | Platform-agnostic game state, touch tracking, drawing.                  |
+| `src/game/game.odin`         | Platform-agnostic game state, touch tracking, the per-frame update.     |
+| `src/game/minefield.odin`    | Difficulty ramp, fair mine spawning, scoring, collisions.               |
+| `src/game/fx.odin`           | Explosions, chain reactions, particles, shake, flash, hit-stop.         |
+| `src/game/draw.odin`         | Rendering and the HUD (score, game over).                               |
+| `tests/sim/`                 | Headless simulation tests: fairness and chain-reaction frequency.       |
 | `ios/project.yml`            | XcodeGen spec for the iOS app target.                                   |
 | `ios/main.c`                 | Three-line C `main` that calls into the Odin library.                   |
 | `scripts/run_desktop.sh`     | Build and run on macOS/Linux.                                           |
@@ -72,6 +76,33 @@ is. `run_desktop.sh` looks in this order and says which one it used:
 
 If none is found it stops with a message saying what to install.
 
+## Gameplay and tuning
+
+The sineball navigates through the minefield: it stays at a fixed x
+(`BALL_X`) and mines scroll in from the right. Each mine passed is a point.
+Touch one and both explode; any mine the blast reaches explodes too, and each
+chained mine adds a bonus point. Tap to retry after the game-over card shows.
+
+Difficulty ramps in two stages by time survived: mines get denser
+(`GAP_START` to `GAP_MIN` over `DENSITY_RAMP_SECONDS`), then the scroll speeds
+up (`SPEED_START` to `SPEED_MAX` over `SPEED_RAMP_SECONDS`). Blast radius grows
+across both stages, so chains are rare early and common late.
+
+Fairness: the spawner walks a hidden lane tall enough for the ball's whole
+swing and never places a mine in it. See the comment at the top of
+`minefield.odin`. All tuning constants sit at the top of each file.
+
+### Tests
+
+```sh
+odin test tests/sim
+```
+
+A bot that follows the hidden lane plays four minutes on 40 seeds in
+portrait, landscape and iPad shapes and must never die. A second test dies on
+purpose at different times and prints how often chains happen. SDL3 has to be
+installed for it to link (no window opens).
+
 ## iOS
 
 Needs an Apple Silicon Mac, Xcode, and XcodeGen (`brew install xcodegen`).
@@ -115,24 +146,15 @@ The Xcode pre-build phase runs `scripts/build_ios_lib.sh`, which picks
 your shell `PATH`. If the build says odin isn't found, create
 `ios/local.env` (git-ignored) containing `ODIN=/path/to/odin`.
 
-## Not verified yet
+## Verified so far
 
-Nothing here has been compiled. The cloud machine that wrote it is Linux, so
-it could not run Xcode or link for iOS, and running the Odin compiler there
-was not allowed. All SDL names and signatures were read from the
-`vendor:sdl3` bindings in Odin dev-2026-12, and the Odin flags from that
-compiler's built-in help text. Things most likely to need a tweak on first build:
-
-1. **`runtime._startup_runtime()`** in `entry.odin`. The runtime's own comment
-   says to call it when you own the entry point, but I have not seen it used
-   from an iOS static library. If linking fails on `__$startup_runtime`, the
-   fallback is to drop `-no-entry-point`, let Odin's static library provide C
-   `main`, delete `ios/main.c`, and add `-force_load` for the library in
-   `OTHER_LDFLAGS`.
-2. **`foreign import "system:SDL3"`** inside `vendor:sdl3` is ignored for a
-   static library (Xcode links the framework). Odin may print a warning.
-3. **`UILaunchScreen: {}`** is used instead of a storyboard to get a true
-   full-screen app. If iOS letterboxes, add a `LaunchScreen.storyboard`.
+- 2026-12-05: builds and runs on an iPhone from Xcode.
+- The game logic compiles with `odin check src -vet -strict-style` and for
+  `-target:darwin_arm64 -subtarget:iphone`, and `tests/sim` passes on Linux
+  (Odin dev-2026-12, SDL 3.4.20).
+- Explosions, HUD and game-over were rendered headless with SDL's software
+  renderer. The safe-area inset (notch / Dynamic Island) has only been read
+  from the SDL API docs; check the score sits below the island on device.
 
 ## Odin "new ABI"
 

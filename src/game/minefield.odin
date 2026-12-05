@@ -47,6 +47,9 @@ MAX_MINES :: 64
 // Mine look and feel. Mines are squares, like the ball.
 MINE_R        :: 0.020 // half the side of a 1x mine, as a fraction of the shorter screen side
 HIT_FORGIVE   :: 0.80  // collision size relative to the drawn size; near-misses feel good
+// A near miss: the ball got within this many ball half-sizes of a mine's
+// hit box as it went by (without touching). The drums react to it.
+NEAR_MISS     :: 1.5
 PULSE_PERIOD  :: 1.1   // seconds between red pulses; every mine pulses together
 PULSE_WIDTH   :: 0.16  // fraction of the period spent going red and back
 
@@ -85,6 +88,7 @@ Mine :: struct {
 	alive:  bool,
 	scored: bool,
 	lit:    bool, // fuse burning: it blows when its sound arrives
+	near:   bool, // the ball came close going past (a near miss once scored)
 	fuse:   f32,  // seconds left
 	lane:   f32,  // the guaranteed path's height when this mine spawned (for tests and debugging)
 	index:  u32,  // spawn number within the run
@@ -210,9 +214,14 @@ minefield_update :: proc(s: ^State, wdt: f32) {
 			m.scored = true
 			s.score += 1
 			s.score_pop = 1
+			if m.near do s.near_misses += 1
 		}
 		// Square against square.
 		hit := m.half * HIT_FORGIVE
+		if !m.scored && abs(mx - bx) < bh + hit {
+			gap := abs(m.y - by) - (bh + hit)
+			if gap >= 0 && gap < NEAR_MISS * bh do m.near = true
+		}
 		if !m.lit && s.invulnerable <= 0 && abs(mx - bx) < bh + hit && abs(m.y - by) < bh + hit {
 			if ball_hit(s, i) do return
 		}

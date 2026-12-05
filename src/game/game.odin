@@ -102,6 +102,8 @@ State :: struct {
 	distance:  f32, // how far the world has scrolled, in screen widths
 	speed:     f32, // scroll speed, screen widths per second
 	score:     int, // mines passed
+	near_misses:   int, // mines passed very close this run (the drums react)
+	shield_breaks: int, // hits a shield took this run
 	chain:     int, // mines destroyed by chain reaction after the hit
 	prev_best: int, // best before this run, to spot a new record
 

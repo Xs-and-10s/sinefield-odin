@@ -34,6 +34,10 @@ Inside a rhythm block, layers follow the difficulty ramp:
 	               blocks grow from short ones to whole bars (call and
 	               response, stop-time, a rolling build, 3-against-4, heavy
 	               and sparse), never the same twice running
+	near miss      the drums drop out at once to the heartbeat for half a
+	               bar, then crash back in on the big drum, on a beat
+	shield hit     a drum and a rim crack, at once, off the grid
+	death          the drums cut dead at contact, so the boom lands alone
 	top speed      a quiet ambient bed (a low drone and a breath of air,
 	               both outside the tone's band) and a rolling tremolo that
 	               swells across each block and carries through the silence
@@ -70,10 +74,12 @@ DRUM_NOTCH_HZ    :: 572.0 // center of the cut: the middle (geometric) of 330-99
 DRUM_NOTCH_DB    :: -18.0
 DRUM_NOTCH_Q     :: 0.7   // wide: about two octaves
 DRUM_ACCENT      :: 0.45  // extra loudness on the hit after a mine is passed
-DRUM_FADE_OUT    :: 0.8   // seconds to fade out after the ball explodes
+DRUM_FADE_OUT    :: 0.008 // seconds: the drums cut dead at contact, so the boom lands in silence
 DRUM_MIN_GAIN    :: 0.03  // skip hits quieter than this
 DRUM_AMBIENT     :: 0.22  // the top-speed drone and air, relative to the drums
 DRUM_TREMOLO     :: 0.45  // loudest point of the top-speed roll
+DRUM_NEAR_MISS_STEPS :: 8   // 16ths of near-silence after a near miss (at least; then to the next beat)
+DRUM_NEAR_MISS_GAP   :: 4.0 // seconds before another near miss can do it again
 
 Drum_Kind :: enum {
 	Don,
@@ -101,6 +107,8 @@ Drum_Source :: struct {
 	density: f32, // 0..1 through the density ramp
 	speed:   f32, // 0..1 through the speed ramp
 	score:   int,
+	near_misses:   int,
+	shield_breaks: int,
 }
 
 Drums :: struct {
@@ -115,6 +123,12 @@ Drums :: struct {
 	accent:    f32,  // pending lift for the next rim or stick hit
 	accent_age: int, // steps it has waited
 	last_score: int,
+	last_near:   int,
+	last_shield: int,
+	near_pending: bool, // a near miss to react to at the next step
+	near_clock:  i64,   // drum clock of the last reaction
+	hold:        int,   // steps of near-miss dropout left
+	near_crash:  bool,  // crash back in on this step
 
 	// The current block: rhythm, then silence. In 16th steps.
 	block:         int, // blocks so far this run
@@ -134,10 +148,12 @@ drums_quit :: proc(d: ^Drums) {
 
 drum_source :: proc(s: ^State) -> Drum_Source {
 	return {
-		playing = DRUMS_ENABLED && s.phase == .Playing,
+		playing = DRUMS_ENABLED && s.phase == .Playing && !s.impact_pending, // cut at contact
 		density = s.density,
 		speed   = clamp((s.speed - SPEED_START) / (SPEED_MAX - SPEED_START), 0, 1),
 		score   = s.score,
+		near_misses   = s.near_misses,
+		shield_breaks = s.shield_breaks,
 	}
 }
 
@@ -151,6 +167,10 @@ drums_update :: proc(d: ^Drums, src: Drum_Source) {
 		d.next_step = f64(d.clock)
 		d.accent = 0
 		d.last_score = src.score
+		d.hold = 0
+		d.near_crash = false
+		d.near_pending = false
+		d.near_clock = -(1 << 40)
 		d.block = -1
 		d.block_start = 0
 		d.block_rhythm = 0
@@ -162,6 +182,16 @@ drums_update :: proc(d: ^Drums, src: Drum_Source) {
 		d.accent_age = 0
 	}
 	d.last_score = src.score
+	if src.playing && src.near_misses > d.last_near &&
+	   d.clock - d.near_clock > i64(DRUM_NEAR_MISS_GAP * AUDIO_RATE) {
+		d.near_pending = true
+	}
+	// A shield took a hit: a drum and a rim crack, right now, off the grid.
+	if src.playing && src.shield_breaks > d.last_shield {
+		drum_hit(d, .Don, d.clock, 1.0)
+		drum_hit(d, .Ka, d.clock, 0.9)
+	}
+	d.last_near, d.last_shield = src.near_misses, src.shield_breaks
 	d.src = src
 }
 
@@ -303,6 +333,33 @@ schedule_step :: proc(d: ^Drums, at: i64) {
 		drum_hit(d, .Roll, at, g * (0.85 + 0.15 * f32(i % 2)))
 		drum_hit(d, .Roll, at + half, g * 0.8)
 	}
+
+	// A near miss: drop out to the heartbeat at once, for half a bar and on
+	// to the next beat, then crash back in. The groove keeps counting
+	// underneath, so it comes back where it would have been.
+	if d.near_pending {
+		d.near_pending = false
+		hold := DRUM_NEAR_MISS_STEPS + (4 - (local + DRUM_NEAR_MISS_STEPS) % 4) % 4
+		if d.hold == 0 && local < d.block_rhythm {
+			// Near the end of a block, it runs into the block's own silence.
+			d.hold = min(hold, d.block_rhythm - local)
+			d.near_clock = d.clock
+		}
+	}
+	if d.hold > 0 {
+		d.hold -= 1
+		switch d.hold % 8 {
+		case 7: drum_hit(d, .Don_Soft, at, 0.8)
+		case 5: drum_hit(d, .Don_Soft, at, 0.55)
+		}
+		if d.hold == 0 do d.near_crash = true
+		return
+	}
+	if d.near_crash && local < d.block_rhythm {
+		flam(d, .Odaiko, at, 1.15)
+		drum_hit(d, .Don, at + i64(DRUM_FLAM * AUDIO_RATE), 0.9)
+	}
+	d.near_crash = false
 
 	// Silence: only the heartbeat. At the very end, a rim call, and (before
 	// the tremolo is there to do it) a soft roll rising into the crash.

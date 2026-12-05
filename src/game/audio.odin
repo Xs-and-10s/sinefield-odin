@@ -1,8 +1,9 @@
 /*
 Procedural audio: nothing is loaded from disk.
 
-	tone   a soft sine that follows the ball: higher on screen, higher pitch.
-	       It swells slightly at each peak and trough, with the glow.
+	tone   follows the ball: higher on screen, higher pitch. A band-limited
+	       square wave by default (see Tone_Wave for the others), softened
+	       by a gentle low-pass. It swells slightly at each peak and trough.
 	boom   one explosion sample, synthesized at startup (noise through a
 	       closing low-pass filter, a falling sub-bass thump, and a crack).
 	       Each explosion plays it at a random speed so chains don't sound
@@ -10,7 +11,10 @@ Procedural audio: nothing is loaded from disk.
 
 Mixing happens on the main thread: every frame, `audio_pump` tops the SDL
 audio stream up to AUDIO_AHEAD seconds of sound. That keeps all state on one
-thread (no locks) at the cost of a few frames of latency.
+thread (no locks). To keep explosions in sync with the picture, a new sound
+throws away the queued-but-unplayed audio and re-synthesizes it with the
+explosion starting right away, and the app asks SDL for small device buffers
+(AUDIO_DEVICE_FRAMES).
 
 On iOS, SDL's default audio session category is "ambient": the ringer switch
 silences the game and it mixes with music the player is already playing.
@@ -23,14 +27,25 @@ import "core:math/rand"
 import sdl "vendor:sdl3"
 
 AUDIO_RATE   :: 48000
-AUDIO_AHEAD  :: 0.05  // seconds of sound kept queued
+AUDIO_AHEAD  :: 0.03  // seconds of sound kept queued
+AUDIO_DEVICE_FRAMES :: "256" // per device buffer (~5 ms); SDL's default 1024 added ~60 ms of lag
 AUDIO_CHUNK  :: 256   // samples synthesized per step
 MAX_VOICES   :: 12
 
 TONE_LOW     :: 330.0 // Hz at the bottom of the screen
 TONE_HIGH    :: 990.0 // Hz at the top
-TONE_GAIN    :: 0.07
-TONE_SWELL   :: 0.6   // extra loudness at a peak or trough
+TONE_WAVE    :: Tone_Wave.Square
+TONE_GAIN    :: 0.04  // square waves are loud for their size
+TONE_SWELL   :: 0.35  // extra loudness at a peak or trough
+TONE_LOWPASS :: 3500.0 // Hz; takes the fizz off the edges
+
+Tone_Wave :: enum {
+	Square,   // hollow, retro, Game Boy
+	Pulse,    // 25% duty: thinner and nasal, NES lead
+	Triangle, // soft and round, NES bass; between sine and square
+	Saw,      // bright and buzzy, synth lead
+	Sine,     // pure; the first version (plus a little 2nd harmonic)
+}
 BOOM_SECONDS :: 1.4
 
 Sfx_Kind :: enum {
@@ -55,7 +70,9 @@ Audio :: struct {
 	boom:   []f32,
 	voices: [MAX_VOICES]Voice,
 
-	tone_phase: f32,
+	wave:       Tone_Wave,
+	tone_phase: f32, // 0..1
+	tone_lp:    f32, // low-pass filter state
 	tone_freq:  f32,
 	tone_gain:  f32,
 	master:     f32, // fades toward 0 when muted, so muting doesn't click
@@ -66,6 +83,7 @@ Audio :: struct {
 audio_init :: proc(a: ^Audio) -> bool {
 	a.boom = make_boom()
 	a.tone_freq = TONE_LOW
+	a.wave = TONE_WAVE
 	spec := sdl.AudioSpec{format = .F32, channels = 1, freq = AUDIO_RATE}
 	a.stream = sdl.OpenAudioDeviceStream(sdl.AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nil, nil)
 	if a.stream == nil do return false
@@ -122,9 +140,14 @@ make_boom :: proc() -> []f32 {
 // Call once per frame, after update. Starts requested sounds and keeps the
 // stream fed.
 audio_pump :: proc(a: ^Audio, s: ^State) {
+	started := s.sfx_count > 0
 	for e in s.sfx[:s.sfx_count] do start_voice(a, e)
 	s.sfx_count = 0
 	if a.stream == nil do return
+
+	// Drop audio that's queued but not yet playing, so the new sound starts
+	// now instead of after it. The tone loses a few ms, which the boom hides.
+	if started do sdl.ClearAudioStream(a.stream)
 
 	// Targets for this frame; the synth glides toward them per sample.
 	target_freq, target_gain := tone_targets(s)
@@ -158,15 +181,18 @@ start_voice :: proc(a: ^Audio, e: Sfx) {
 
 synth :: proc(a: ^Audio, target_freq, target_gain, target_master: f32) {
 	glide := f32(1 - math.exp(-1.0 / (0.01 * AUDIO_RATE))) // ~10 ms smoothing
+	lp_k := f32(1 - math.exp(-math.TAU * TONE_LOWPASS / AUDIO_RATE))
 	for &out in a.buf {
 		a.tone_freq += (target_freq - a.tone_freq) * glide
 		a.tone_gain += (target_gain - a.tone_gain) * glide
 		a.master += (target_master - a.master) * glide
 
-		a.tone_phase += math.TAU * a.tone_freq / AUDIO_RATE
-		if a.tone_phase > math.TAU do a.tone_phase -= math.TAU
-		// A touch of second harmonic so it isn't a test tone.
-		v := (math.sin(a.tone_phase) + 0.18 * math.sin(2 * a.tone_phase)) * a.tone_gain
+		dt := a.tone_freq / AUDIO_RATE
+		a.tone_phase += dt
+		if a.tone_phase >= 1 do a.tone_phase -= 1
+		raw := oscillator(a.wave, a.tone_phase, dt)
+		a.tone_lp += (raw - a.tone_lp) * lp_k
+		v := a.tone_lp * a.tone_gain
 
 		for &voice in a.voices {
 			if !voice.active do continue
@@ -182,4 +208,39 @@ synth :: proc(a: ^Audio, target_freq, target_gain, target_master: f32) {
 
 		out = math.tanh(v) * a.master // soft limit when chains stack up
 	}
+}
+
+// One sample of the tone at phase t (0..1). dt is the phase step per sample;
+// polyBLEP rounds off the jumps in square, pulse, and saw so high notes don't
+// alias into harsh extra tones.
+oscillator :: proc(wave: Tone_Wave, t, dt: f32) -> f32 {
+	switch wave {
+	case .Square:
+		v: f32 = t < 0.5 ? 1 : -1
+		return v + poly_blep(t, dt) - poly_blep(math.mod(t + 0.5, 1), dt)
+	case .Pulse:
+		DUTY :: 0.25
+		v: f32 = t < DUTY ? 1 : -1
+		return (v + poly_blep(t, dt) - poly_blep(math.mod(t + 1 - DUTY, 1), dt)) * 0.8
+	case .Triangle:
+		return (4 * abs(t - 0.5) - 1) * 1.3
+	case .Saw:
+		return (2 * t - 1 - poly_blep(t, dt)) * 1.2
+	case .Sine:
+		p := t * math.TAU
+		return (math.sin(p) + 0.18 * math.sin(2 * p)) * 1.6
+	}
+	return 0
+}
+
+poly_blep :: proc(t, dt: f32) -> f32 {
+	if t < dt {
+		x := t / dt
+		return x + x - x * x - 1
+	}
+	if t > 1 - dt {
+		x := (t - 1) / dt
+		return x * x + x + x + 1
+	}
+	return 0
 }

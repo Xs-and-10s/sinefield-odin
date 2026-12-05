@@ -60,6 +60,8 @@ app_init :: proc "c" (appstate: ^rawptr, argc: c.int, argv: [^]cstring) -> sdl.A
 
 	// Respect the ringer switch and mix with the player's music.
 	sdl.SetHint(sdl.HINT_AUDIO_CATEGORY, "ambient")
+	// Small device buffers so explosions land with the picture.
+	sdl.SetHint(sdl.HINT_AUDIO_DEVICE_SAMPLE_FRAMES, game.AUDIO_DEVICE_FRAMES)
 
 	if !sdl.Init({.VIDEO, .AUDIO}) {
 		log.errorf("SDL_Init failed: %s", sdl.GetError())

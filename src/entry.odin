@@ -38,7 +38,11 @@ when IS_IOS {
 		// initializers, @(init) procs). The runtime documents calling this
 		// yourself when you own the entry point.
 		runtime._startup_runtime()
-		return sdl.RunApp(argc, argv, ios_sdl_main, nil)
+		// SDL's C header declares the main function as returning int, but some
+		// Odin releases' vendor:sdl3 declare sdl.main_func with no return.
+		// Both are the same pointer at the C level, so transmute to whatever
+		// this compiler's bindings say.
+		return sdl.RunApp(argc, argv, transmute(sdl.main_func)rawptr(ios_sdl_main), nil)
 	}
 
 	ios_sdl_main :: proc "c" (argc: c.int, argv: [^]cstring) -> c.int {

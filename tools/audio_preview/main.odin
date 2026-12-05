@@ -8,7 +8,8 @@ A solo run: by default fast-forwarded, the difficulty ramp playing out at
 pass e.g. `105 1`: the ramp tops out at 65 s, then 40 s at full speed. The
 ball drifts up and down,
 mines are passed at the rate the ramp spawns them, and the run ends in a
-boom. Writes drums+tone.wav and drums-only.wav (16-bit mono, 48 kHz).
+boom. A few near misses and a shield hit happen at fixed times
+(NEAR_MISSES_AT, SHIELD_AT) so their drum reactions can be heard. Writes drums+tone.wav and drums-only.wav (16-bit mono, 48 kHz).
 */
 package audio_preview
 
@@ -22,6 +23,8 @@ import game "../../src/game"
 ramp_speedup: f64 = 1.5
 run_seconds:  f64 = 45 // of sound
 TAIL_SECONDS :: 2.5    // after the boom
+NEAR_MISSES_AT :: [?]f64{14, 48, 72, 88} // seconds of sound
+SHIELD_AT      :: 30.0
 
 main :: proc() {
 	dir := len(os.args) > 1 ? os.args[1] : "."
@@ -60,7 +63,15 @@ render :: proc(with_tone: bool) -> []f32 {
 		else if t - chunk_s < run_seconds {
 			game.start_voice(a, {kind = .Boom, gain = 1, rate = 0.85})
 		}
+		near, shields := 0, 0
+		for at in NEAR_MISSES_AT do if t >= at do near += 1
+		if t >= SHIELD_AT do shields = 1
+		if t >= SHIELD_AT && t - chunk_s < SHIELD_AT {
+			game.start_voice(a, {kind = .Shield_Break, gain = 0.6, rate = 1})
+		}
 		game.drums_update(&a.drums, {
+			near_misses   = near,
+			shield_breaks = shields,
 			playing = alive,
 			density = diff.density,
 			speed   = clamp((diff.speed - game.SPEED_START) / (game.SPEED_MAX - game.SPEED_START), 0, 1),

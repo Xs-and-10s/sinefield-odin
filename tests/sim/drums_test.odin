@@ -5,6 +5,7 @@ random generator alone, and they keep out of the tone's 330-990 Hz band.
 */
 package sim_test
 
+import "core:fmt"
 import "core:math"
 import "core:math/rand"
 import "core:testing"
@@ -116,4 +117,73 @@ drums_duck :: proc(t: ^testing.T) {
 		sb += abs(game.drums_sample(b, 1))
 	}
 	testing.expect(t, sb < sa * (1 - game.DRUM_DUCK) * 1.01, "a full swell should duck by DRUM_DUCK")
+}
+
+@(test)
+near_miss_drops_out_then_crashes_back :: proc(t: ^testing.T) {
+	a, b := new_drums(), new_drums()
+	defer { free_drums(a); free_drums(b) }
+	src := game.Drum_Source{playing = true, density = 1, speed = 0.5} // below the tremolo
+	game.drums_update(a, src)
+	game.drums_update(b, src)
+	for _ in 0 ..< game.AUDIO_RATE {
+		game.drums_sample(a, 0)
+		game.drums_sample(b, 0)
+	}
+	src.near_misses = 1
+	game.drums_update(b, src)
+	// Over the next half second, count new hits other than the heartbeat:
+	// the steady groove has several, the dropout none.
+	t0 := a.clock
+	for _ in 0 ..< game.AUDIO_RATE / 2 {
+		game.drums_sample(a, 0)
+		game.drums_sample(b, 0)
+	}
+	busy_hits :: proc(d: ^game.Drums, from: i64) -> (n: int) {
+		for h in d.hits do if h.active && h.start >= from && h.kind != .Don_Soft do n += 1
+		return
+	}
+	na, nb := busy_hits(a, t0), busy_hits(b, t0)
+	testing.expectf(t, na >= 2 && nb == 0, "groove %d hits, after a near miss %d", na, nb)
+	// Then it crashes back in on the big drum.
+	for _ in 0 ..< 2 * game.AUDIO_RATE do game.drums_sample(b, 0)
+	crashed := false
+	for h in b.hits do if h.active && h.kind == .Odaiko && h.start > t0 do crashed = true
+	testing.expect(t, crashed, "no crash after the dropout")
+}
+
+@(test)
+drums_cut_dead_on_impact :: proc(t: ^testing.T) {
+	d := new_drums()
+	defer free_drums(d)
+	game.drums_update(d, busy)
+	for _ in 0 ..< 2 * game.AUDIO_RATE do game.drums_sample(d, 0)
+	game.drums_update(d, {})
+	for _ in 0 ..< game.AUDIO_RATE / 50 do game.drums_sample(d, 0) // 20 ms
+	testing.expect(t, game.drums_sample(d, 0) == 0, "drums should be silent 20 ms after contact")
+}
+
+@(test)
+near_misses_happen_but_not_constantly :: proc(t: ^testing.T) {
+	// A tidy bot rides the middle of the lane; a sloppy one wanders across
+	// it, the way a person does.
+	for sloppy in ([?]f32{0, 0.5, 0.8}) {
+		total, seconds := 0, 0
+		for seed in u64(1) ..= 10 {
+			s := new_state(393.0 / 852.0, seed)
+			defer free(s)
+			s.next_shield = 1e9
+			for _ in 0 ..< 60 * 90 {
+				if y, ok := bot_target(s); ok {
+					y += sloppy * game.AMPLITUDE * math.sin(f32(s.time) * 1.7)
+					game.touch_move(s, 1, 0.8, y)
+				}
+				game.update(s, DT)
+				if s.phase == .Dead do break
+			}
+			total += s.near_misses
+			seconds += int(s.run_time)
+		}
+		fmt.printfln("bot wandering %.1f: %d near misses in %d s (%.1f per minute)", sloppy, total, seconds, f32(total) * 60 / f32(max(seconds, 1)))
+	}
 }

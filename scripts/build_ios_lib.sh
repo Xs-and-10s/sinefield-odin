@@ -52,6 +52,10 @@ mkdir -p "$OUT_DIR"
 
 LIB="$OUT_DIR/libsinefield.a"
 before="$( [[ -f "$LIB" ]] && shasum "$LIB" || true )"
+# Odin makes the library with `ar rcs`, which adds to an existing archive and
+# never removes members. Object names change between builds, so old copies of
+# the game would pile up and the linker could pick a stale one. Start fresh.
+rm -f "$LIB"
 
 set -x
 "$ODIN" build "$ROOT/src" \

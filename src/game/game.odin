@@ -38,7 +38,7 @@ SHADOW_COUNT    :: 14    // shadow copies behind the ball
 SHADOW_INTERVAL :: 0.07  // seconds between shadows
 SHADOW_SHRINK   :: 0.88  // each shadow's size relative to the one before it
 SHADOW_FADE     :: 0.80  // each shadow's opacity relative to the one before it
-SHOW_CENTER     :: true  // the red center line; turn off once movement feels right
+SHOW_CENTER     :: false // the red center line (a tuning aid); true to show it
 GLOW_SHARPNESS  :: 12.0  // higher = the peak/trough glow is a shorter blip
 
 // A finger on screen, normalized to 0..1.

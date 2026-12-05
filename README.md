@@ -43,7 +43,7 @@ and each callback restores it first.
 
 | Tool    | Version used here                         | Status |
 |---------|-------------------------------------------|--------|
-| Odin    | `dev-2026-12` (released 2026-12-01)       | Checked: latest release and the ABI break; do not mix older Odin objects |
+| Odin    | `dev-2026-12` or newer (released 2026-12-01) | Checked: latest release and the ABI break; do not mix older Odin objects |
 | SDL3    | 3.4.20                                    | Checked: matches `vendor/sdl3/sdl3_version.odin` in dev-2026-12, and the `SDL3-3.4.20.dmg` release asset exists |
 | Xcode   | 16 or newer                               | Guess |
 | XcodeGen| any recent (`brew install xcodegen`)      | Guess |
@@ -75,6 +75,14 @@ If none is found it stops with a message saying what to install.
 ## iOS
 
 Needs an Apple Silicon Mac, Xcode, and XcodeGen (`brew install xcodegen`).
+
+Odin must be `dev-2026-12` or newer, the release with the new ABI. Homebrew's
+`odin` can lag behind, so check `odin version`. The build scripts print a
+warning when it's older.
+
+`scripts/build_ios_lib.sh` takes `iphonesimulator` (the default) or
+`iphoneos`. You rarely need to run it by hand: Xcode runs it before every
+build and picks the right one for the destination you selected.
 
 **Simulator**
 

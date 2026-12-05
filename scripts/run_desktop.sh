@@ -12,6 +12,8 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 ODIN="${ODIN:-odin}"
+source "$ROOT/scripts/odin_version_check.sh"
+odin_version_check "$ODIN"
 OUT_DIR="$ROOT/build/desktop"
 mkdir -p "$OUT_DIR"
 

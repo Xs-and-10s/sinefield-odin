@@ -20,6 +20,8 @@ if [[ -z "$ODIN" ]]; then
 	done
 fi
 [[ -x "$ODIN" ]] || { echo "error: odin not found. Put ODIN=/path/to/odin in ios/local.env" >&2; exit 1; }
+source "$ROOT/scripts/odin_version_check.sh"
+odin_version_check "$ODIN"
 
 PLATFORM="${PLATFORM_NAME:-${1:-iphonesimulator}}"
 case "$PLATFORM" in

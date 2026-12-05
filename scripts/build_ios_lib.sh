@@ -50,6 +50,9 @@ fi
 OUT_DIR="$ROOT/build/ios/$PLATFORM"
 mkdir -p "$OUT_DIR"
 
+LIB="$OUT_DIR/libsinefield.a"
+before="$( [[ -f "$LIB" ]] && shasum "$LIB" || true )"
+
 set -x
 "$ODIN" build "$ROOT/src" \
 	-target:"$TARGET" \
@@ -59,3 +62,14 @@ set -x
 	-no-entry-point \
 	"${OPT[@]}" \
 	-out:"$OUT_DIR/libsinefield.a"
+{ set +x; } 2>/dev/null
+
+# Xcode links libsinefield.a through OTHER_LDFLAGS, so it doesn't know the
+# app depends on it: when only Odin code changed, it would skip the link
+# and run the old game. Touching main.c (mtime only; git ignores it) makes
+# Xcode recompile it and relink the app.
+after="$(shasum "$LIB")"
+if [[ "$before" != "$after" ]]; then
+	touch "$ROOT/ios/main.c"
+	echo "libsinefield.a changed; touched ios/main.c so Xcode relinks"
+fi

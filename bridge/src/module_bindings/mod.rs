@@ -7,22 +7,46 @@
 use spacetimedb_sdk::__codegen::{self as __sdk, __lib, __sats, __ws};
 
 pub mod attempt_type;
+pub mod create_private_reducer;
 pub mod daily_race_table;
 pub mod daily_race_type;
 pub mod daily_run_table;
 pub mod daily_run_type;
+pub mod join_code_reducer;
+pub mod leave_lobby_reducer;
+pub mod lobby_member_table;
+pub mod lobby_member_type;
+pub mod lobby_table;
+pub mod lobby_timer_type;
+pub mod lobby_type;
 pub mod player_table;
 pub mod player_type;
+pub mod quick_race_reducer;
+pub mod rematch_reducer;
+pub mod report_reducer;
+pub mod set_ready_reducer;
 pub mod start_daily_reducer;
 pub mod submit_run_reducer;
 
 pub use attempt_type::Attempt;
+pub use create_private_reducer::create_private;
 pub use daily_race_table::*;
 pub use daily_race_type::DailyRace;
 pub use daily_run_table::*;
 pub use daily_run_type::DailyRun;
+pub use join_code_reducer::join_code;
+pub use leave_lobby_reducer::leave_lobby;
+pub use lobby_member_table::*;
+pub use lobby_member_type::LobbyMember;
+pub use lobby_table::*;
+pub use lobby_timer_type::LobbyTimer;
+pub use lobby_type::Lobby;
 pub use player_table::*;
 pub use player_type::Player;
+pub use quick_race_reducer::quick_race;
+pub use rematch_reducer::rematch;
+pub use report_reducer::report;
+pub use set_ready_reducer::set_ready;
 pub use start_daily_reducer::start_daily;
 pub use submit_run_reducer::submit_run;
 
@@ -34,6 +58,23 @@ pub use submit_run_reducer::submit_run;
 /// to indicate which reducer caused the event.
 
 pub enum Reducer {
+    CreatePrivate,
+    JoinCode {
+        code: String,
+    },
+    LeaveLobby,
+    QuickRace,
+    Rematch,
+    Report {
+        race: u32,
+        distance: f32,
+        y: u8,
+        alive: bool,
+        score: u32,
+    },
+    SetReady {
+        ready: bool,
+    },
     StartDaily,
     SubmitRun {
         day: u32,
@@ -50,6 +91,13 @@ impl __sdk::InModule for Reducer {
 impl __sdk::Reducer for Reducer {
     fn reducer_name(&self) -> &'static str {
         match self {
+            Reducer::CreatePrivate => "create_private",
+            Reducer::JoinCode { .. } => "join_code",
+            Reducer::LeaveLobby => "leave_lobby",
+            Reducer::QuickRace => "quick_race",
+            Reducer::Rematch => "rematch",
+            Reducer::Report { .. } => "report",
+            Reducer::SetReady { .. } => "set_ready",
             Reducer::StartDaily => "start_daily",
             Reducer::SubmitRun { .. } => "submit_run",
             _ => unreachable!(),
@@ -58,6 +106,33 @@ impl __sdk::Reducer for Reducer {
     #[allow(clippy::clone_on_copy)]
     fn args_bsatn(&self) -> Result<Vec<u8>, __sats::bsatn::EncodeError> {
         match self {
+            Reducer::CreatePrivate => {
+                __sats::bsatn::to_vec(&create_private_reducer::CreatePrivateArgs {})
+            }
+            Reducer::JoinCode { code } => {
+                __sats::bsatn::to_vec(&join_code_reducer::JoinCodeArgs { code: code.clone() })
+            }
+            Reducer::LeaveLobby => __sats::bsatn::to_vec(&leave_lobby_reducer::LeaveLobbyArgs {}),
+            Reducer::QuickRace => __sats::bsatn::to_vec(&quick_race_reducer::QuickRaceArgs {}),
+            Reducer::Rematch => __sats::bsatn::to_vec(&rematch_reducer::RematchArgs {}),
+            Reducer::Report {
+                race,
+                distance,
+                y,
+                alive,
+                score,
+            } => __sats::bsatn::to_vec(&report_reducer::ReportArgs {
+                race: race.clone(),
+                distance: distance.clone(),
+                y: y.clone(),
+                alive: alive.clone(),
+                score: score.clone(),
+            }),
+            Reducer::SetReady { ready } => {
+                __sats::bsatn::to_vec(&set_ready_reducer::SetReadyArgs {
+                    ready: ready.clone(),
+                })
+            }
             Reducer::StartDaily => __sats::bsatn::to_vec(&start_daily_reducer::StartDailyArgs {}),
             Reducer::SubmitRun {
                 day,
@@ -81,6 +156,8 @@ impl __sdk::Reducer for Reducer {
 pub struct DbUpdate {
     daily_race: __sdk::TableUpdate<DailyRace>,
     daily_run: __sdk::TableUpdate<DailyRun>,
+    lobby: __sdk::TableUpdate<Lobby>,
+    lobby_member: __sdk::TableUpdate<LobbyMember>,
     player: __sdk::TableUpdate<Player>,
 }
 
@@ -96,6 +173,12 @@ impl TryFrom<__ws::v2::TransactionUpdate> for DbUpdate {
                 "daily_run" => db_update
                     .daily_run
                     .append(daily_run_table::parse_table_update(table_update)?),
+                "lobby" => db_update
+                    .lobby
+                    .append(lobby_table::parse_table_update(table_update)?),
+                "lobby_member" => db_update
+                    .lobby_member
+                    .append(lobby_member_table::parse_table_update(table_update)?),
                 "player" => db_update
                     .player
                     .append(player_table::parse_table_update(table_update)?),
@@ -131,6 +214,12 @@ impl __sdk::DbUpdate for DbUpdate {
         diff.daily_run = cache
             .apply_diff_to_table::<DailyRun>("daily_run", &self.daily_run)
             .with_updates_by_pk(|row| &row.id);
+        diff.lobby = cache
+            .apply_diff_to_table::<Lobby>("lobby", &self.lobby)
+            .with_updates_by_pk(|row| &row.id);
+        diff.lobby_member = cache
+            .apply_diff_to_table::<LobbyMember>("lobby_member", &self.lobby_member)
+            .with_updates_by_pk(|row| &row.identity);
         diff.player = cache
             .apply_diff_to_table::<Player>("player", &self.player)
             .with_updates_by_pk(|row| &row.identity);
@@ -146,6 +235,12 @@ impl __sdk::DbUpdate for DbUpdate {
                     .append(__sdk::parse_row_list_as_inserts(table_rows.rows)?),
                 "daily_run" => db_update
                     .daily_run
+                    .append(__sdk::parse_row_list_as_inserts(table_rows.rows)?),
+                "lobby" => db_update
+                    .lobby
+                    .append(__sdk::parse_row_list_as_inserts(table_rows.rows)?),
+                "lobby_member" => db_update
+                    .lobby_member
                     .append(__sdk::parse_row_list_as_inserts(table_rows.rows)?),
                 "player" => db_update
                     .player
@@ -169,6 +264,12 @@ impl __sdk::DbUpdate for DbUpdate {
                 "daily_run" => db_update
                     .daily_run
                     .append(__sdk::parse_row_list_as_deletes(table_rows.rows)?),
+                "lobby" => db_update
+                    .lobby
+                    .append(__sdk::parse_row_list_as_deletes(table_rows.rows)?),
+                "lobby_member" => db_update
+                    .lobby_member
+                    .append(__sdk::parse_row_list_as_deletes(table_rows.rows)?),
                 "player" => db_update
                     .player
                     .append(__sdk::parse_row_list_as_deletes(table_rows.rows)?),
@@ -189,6 +290,8 @@ impl __sdk::DbUpdate for DbUpdate {
 pub struct AppliedDiff<'r> {
     daily_race: __sdk::TableAppliedDiff<'r, DailyRace>,
     daily_run: __sdk::TableAppliedDiff<'r, DailyRun>,
+    lobby: __sdk::TableAppliedDiff<'r, Lobby>,
+    lobby_member: __sdk::TableAppliedDiff<'r, LobbyMember>,
     player: __sdk::TableAppliedDiff<'r, Player>,
     __unused: std::marker::PhantomData<&'r ()>,
 }
@@ -205,6 +308,12 @@ impl<'r> __sdk::AppliedDiff<'r> for AppliedDiff<'r> {
     ) {
         callbacks.invoke_table_row_callbacks::<DailyRace>("daily_race", &self.daily_race, event);
         callbacks.invoke_table_row_callbacks::<DailyRun>("daily_run", &self.daily_run, event);
+        callbacks.invoke_table_row_callbacks::<Lobby>("lobby", &self.lobby, event);
+        callbacks.invoke_table_row_callbacks::<LobbyMember>(
+            "lobby_member",
+            &self.lobby_member,
+            event,
+        );
         callbacks.invoke_table_row_callbacks::<Player>("player", &self.player, event);
     }
 }
@@ -868,7 +977,10 @@ impl __sdk::SpacetimeModule for RemoteModule {
     fn register_tables(client_cache: &mut __sdk::ClientCache<Self>) {
         daily_race_table::register_table(client_cache);
         daily_run_table::register_table(client_cache);
+        lobby_table::register_table(client_cache);
+        lobby_member_table::register_table(client_cache);
         player_table::register_table(client_cache);
     }
-    const ALL_TABLE_NAMES: &'static [&'static str] = &["daily_race", "daily_run", "player"];
+    const ALL_TABLE_NAMES: &'static [&'static str] =
+        &["daily_race", "daily_run", "lobby", "lobby_member", "player"];
 }

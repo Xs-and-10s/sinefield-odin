@@ -1,4 +1,4 @@
-//! Sinefield's SpacetimeDB module: the Daily Race.
+//! Sinefield's SpacetimeDB module: the Daily Race, and live races (lobby.rs).
 //!
 //! Everyone gets the same minefield each UTC day (one shared seed). Each phone
 //! plays its own run and uploads the result plus a "ghost": the ball's height
@@ -6,19 +6,22 @@
 //! ghosts. Farthest distance wins; score is a style number shown alongside.
 //!
 //! Cost rules (Maincloud Free is about 3M function calls a month):
-//! - No scheduled reducers. Nothing runs unless a player does something.
+//! - No repeating timers. Nothing runs unless a player does something (the only
+//!   timers are one-shot lobby timers, see lobby.rs).
 //! - A run costs two reducer calls: `start_daily` and `submit_run`.
 //! - Old days are pruned when a new day's row is first created, not by a timer.
+
+mod lobby;
 
 use spacetimedb::{Identity, ReducerContext, Table, Timestamp};
 
 /// Must match PATH_STEP in src/game/ghosts.odin.
 pub const PATH_STEP: f32 = 0.0125;
 /// Must match SPEED_MAX in src/game/minefield.odin (screen widths per second).
-const SPEED_MAX: f32 = 0.80;
+pub(crate) const SPEED_MAX: f32 = 0.80;
 /// Leeway for clock differences and the time between tapping and the server
 /// recording the start, in screen widths.
-const DISTANCE_SLACK: f32 = 2.0;
+pub(crate) const DISTANCE_SLACK: f32 = 2.0;
 const MAX_DISTANCE: f32 = 100_000.0;
 const MAX_PATH: usize = 1 << 20;
 const KEEP_DAYS: u32 = 7;
@@ -84,6 +87,8 @@ const COLORS: u8 = 6;
 
 #[spacetimedb::reducer(client_connected)]
 pub fn connect(ctx: &ReducerContext) {
+    // A lobby seat left over from a connection that dropped without notice.
+    lobby::leave(ctx, ctx.sender());
     if ctx.db.player().identity().find(ctx.sender()).is_some() {
         return;
     }
@@ -94,6 +99,11 @@ pub fn connect(ctx: &ReducerContext) {
         name: format!("{} {}", ADJECTIVES[a], NOUNS[n]),
         color: ctx.random::<u8>() % COLORS,
     });
+}
+
+#[spacetimedb::reducer(client_disconnected)]
+pub fn disconnect(ctx: &ReducerContext) {
+    lobby::leave(ctx, ctx.sender());
 }
 
 /// Called when the player taps DAILY. Makes today's race if it's the first

@@ -283,9 +283,7 @@ draw_hud :: proc(s: ^State, r: ^sdl.Renderer, fw, fh: f32) {
 		if s.settings.best > 0 {
 			text(r, sx + margin, sy + margin, small, fmt.tprintf("BEST %d", s.settings.best), SKY_BLUE)
 		}
-		blink := 0.6 + 0.4 * math.sin(f32(s.fx_time) * 4)
-		centered(r, cx, fh * 0.68, mid, "TAP TO START", WHITE, blink)
-		centered(r, cx, fh * 0.68 + mid * line * 1.8, small, "DRAG TO STEER", SKY_BLUE, 0.8)
+		draw_menu(s, r, fw, fh, mid, small, line)
 
 	case .Playing:
 		// Score, top-left: the right thumb steers, so the left side stays
@@ -297,6 +295,51 @@ draw_hud :: proc(s: ^State, r: ^sdl.Renderer, fw, fh: f32) {
 		text(r, sx + margin, sy + margin, base, fmt.tprintf("%d", total_score(s)), WHITE)
 		draw_game_over(s, r, fw, fh, cx, big, mid, small, line)
 	}
+}
+
+// The start screen's SOLO and RACE buttons. SOLO breathes gently to invite a
+// tap; RACE is dim, and shakes and lights up COMING SOON when tapped.
+draw_menu :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, mid, small, line: f32) {
+	border := max(math.round(min(fw, fh) * 0.006), 2)
+
+	solo := menu_button_rect(s, .Solo)
+	breathe := 0.5 + 0.5 * math.sin(f32(s.fx_time) * 3)
+	draw_button(r, solo, fw, fh, border, WHITE, 0.06 + 0.06 * breathe, 0.75 + 0.25 * breathe, 0)
+	button_label(r, solo, fw, fh, mid, line, "SOLO", WHITE, 1, 0)
+
+	race := menu_button_rect(s, .Race)
+	n := s.race_nudge
+	shake := n * n * math.sin(f32(s.fx_time) * 60) * border * 3
+	draw_button(r, race, fw, fh, border, SKY_BLUE, 0.03, 0.35 + 0.5 * n, shake)
+	button_label(r, race, fw, fh, mid, line, "RACE", SKY_BLUE, 0.45 + 0.55 * n, shake)
+
+	soon_y := race[3] * fh + small * line * 0.9
+	centered(r, fw / 2, soon_y, small, "COMING SOON", SKY_BLUE, 0.5 + 0.5 * n)
+	centered(r, fw / 2, soon_y + small * line * 2.2, small, "DRAG TO STEER", WHITE, 0.45)
+}
+
+draw_button :: proc(r: ^sdl.Renderer, rect: [4]f32, fw, fh, border: f32, col: [3]f32, fill, edge, dx: f32) {
+	x, y := rect[0] * fw + dx, rect[1] * fh
+	w, h := (rect[2] - rect[0]) * fw, (rect[3] - rect[1]) * fh
+	sdl.SetRenderDrawColorFloat(r, col.r, col.g, col.b, fill)
+	inner := sdl.FRect{x, y, w, h}
+	sdl.RenderFillRect(r, &inner)
+	sdl.SetRenderDrawColorFloat(r, col.r, col.g, col.b, edge)
+	sides := [4]sdl.FRect{
+		{x, y, w, border},
+		{x, y + h - border, w, border},
+		{x, y + border, border, h - 2 * border},
+		{x + w - border, y + border, border, h - 2 * border},
+	}
+	sdl.RenderFillRects(r, raw_data(sides[:]), len(sides))
+}
+
+button_label :: proc(r: ^sdl.Renderer, rect: [4]f32, fw, fh, want, line: f32, str: string, col: [3]f32, alpha, dx: f32) {
+	w := (rect[2] - rect[0]) * fw
+	scale := max(min(want, math.floor(w * 0.7 / text_width(str, 1))), 1)
+	cx := (rect[0] + rect[2]) / 2 * fw + dx
+	cy := (rect[1] + rect[3]) / 2 * fh
+	text(r, cx - text_width(str, scale) / 2, cy - scale * line / 2, scale, str, col, alpha)
 }
 
 // BOOM slams in on impact, shaking with the screen. Then it gives way to the

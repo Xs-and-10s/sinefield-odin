@@ -99,7 +99,7 @@ explosions. During a solo run a procedural, taiko-feel drum track
 and stick patterns as the mines crowd in, then full drums, fills and double
 time as the speed climbs. It stays out of the tone's 330-990 Hz band and dips
 when the tone swells. `DRUM_GAIN` sets its level and `DRUMS_ENABLED` turns it
-off. Render a preview with `odin run tools/audio_preview -- /tmp`.
+off. Render a preview with `odin run tools/audio_preview -- /tmp` (fast-forwarded), or a real-time run with `odin run tools/audio_preview -- /tmp 105 1`.
 The speaker button (top right) mutes everything; the best score and mute
 setting are saved in SDL's pref folder.
 

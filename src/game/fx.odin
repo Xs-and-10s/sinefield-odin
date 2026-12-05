@@ -128,6 +128,7 @@ ball_hit :: proc(s: ^State, mine_index: int) -> (dead: bool) {
 // screen kicks, and the ball gets a moment of grace to get clear.
 shield_break :: proc(s: ^State, mine_index: int) {
 	s.shield = false
+	s.shield_breaks += 1
 	s.invulnerable = SHIELD_GRACE
 	schedule_shield(s) // a held shield doesn't bank time toward the next one
 	play_sfx(s, .Shield_Break, 0.6)

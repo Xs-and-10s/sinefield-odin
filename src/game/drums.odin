@@ -21,14 +21,22 @@ Layers. Intensity follows the difficulty ramp, one layer at a time:
 
 	start          a heartbeat (lub-dub, twice a bar)
 	density ramp   rim clicks, then stick patterns as mines crowd in
-	speed ramp     full dons, then fills every 4 bars, then double time
-	               with fills every 2 bars as the speed nears its cap.
-	               From here the music runs in 8-bar sections: six bars of
-	               groove, a break (one big drum, then near-silence), and a
-	               whole-bar fill that crashes into the next section.
+	speed ramp     full dons, then fills, then double time.
+	               From here the music runs in sections of 8 or 12 bars.
+	               Each opens with space: the big drum lands, rings out into
+	               a bar or two with only a pulse under it (the heartbeat, or
+	               a soft roll), then the groove rebuilds a layer at a time
+	               (rims, sticks, dons). Each ends with a fill picked from a
+	               handful (call and response, stop-time, a rolling build, a
+	               3-against-4, a heavy sparse one), never the same twice
+	               running, crashing into the next section.
 	top speed      a quiet ambient bed (a low drone and a breath of air,
 	               both outside the tone's band) and a rolling tremolo that
-	               swells over each section and carries through the breaks
+	               swells over each section and carries through the space
+
+Hands, not a grid: every hit lands a few ms late by a repeatable amount and
+varies a little in loudness, and the biggest hits are flams (a soft grace
+note just before).
 
 The tempo creeps from DRUM_TEMPO_START to DRUM_TEMPO_END with the scroll
 speed. Each mine passed accents the next rim or stick hit (on the grid, so it
@@ -103,6 +111,14 @@ Drums :: struct {
 	accent:    f32,  // pending lift for the next rim or stick hit
 	accent_age: int, // steps it has waited
 	last_score: int,
+
+	// Sections, once the full drums are in.
+	in_sections: bool,
+	sec_index:   int, // sections so far; 0 is the lead-in (a groove bar and a fill)
+	sec_start:   int, // bar it began
+	sec_len:     int, // bars
+	sec_space:   int, // bars of space at its start
+	fill:        int, // which fill ends it
 }
 
 drums_init :: proc(d: ^Drums) {
@@ -132,6 +148,7 @@ drums_update :: proc(d: ^Drums, src: Drum_Source) {
 		d.next_step = f64(d.clock)
 		d.accent = 0
 		d.last_score = src.score
+		d.in_sections = false
 	}
 	if !src.playing do d.running = false
 	if src.playing && src.score > d.last_score {
@@ -195,9 +212,16 @@ drum_hash :: proc(step: int, salt: u64) -> f32 {
 	return f32(z >> 40) / f32(1 << 24)
 }
 
-drum_hit :: proc(d: ^Drums, kind: Drum_Kind, start: i64, gain: f32) {
+DRUM_JITTER :: 0.006 // seconds: hits land up to this late, by a repeatable amount
+DRUM_FLAM   :: 0.022 // seconds between a flam's grace note and its main hit
+
+drum_hit :: proc(d: ^Drums, kind: Drum_Kind, at: i64, gain: f32) {
 	if gain < DRUM_MIN_GAIN do return
-	g := gain * (0.88 + 0.24 * drum_hash(d.step, u64(kind) + 1)) // a human hand
+	// A human hand: a little late, a little uneven. Always late, never early,
+	// so a hit never starts in audio that's already been rendered.
+	jitter: f32 = kind == .Roll ? DRUM_JITTER / 4 : DRUM_JITTER
+	start := at + i64(jitter * AUDIO_RATE * drum_hash(d.step, u64(kind) + 17))
+	g := gain * (0.88 + 0.24 * drum_hash(d.step, u64(kind) + 1))
 	if (kind == .Ka || kind == .Stick) && d.accent > 0 {
 		g += DRUM_ACCENT * d.accent
 		d.accent = 0
@@ -211,13 +235,31 @@ drum_hit :: proc(d: ^Drums, kind: Drum_Kind, start: i64, gain: f32) {
 	d.hits[slot] = {kind = kind, start = start, gain = g, active = true}
 }
 
-// The patterns: 16 steps to a bar, 4 bars to a phrase, and (once the full
-// drums are in) 8 bars to a section.
+// A big hit played as a flam: a soft grace note, then the hit.
+flam :: proc(d: ^Drums, kind: Drum_Kind, at: i64, gain: f32) {
+	drum_hit(d, .Roll, at, gain * 0.35)
+	drum_hit(d, kind, at + i64(DRUM_FLAM * AUDIO_RATE), gain)
+}
+
+FILL_COUNT :: 5
+
+// Decide the shape of a new section starting at `bar`.
+begin_section :: proc(d: ^Drums, bar: int) {
+	d.sec_index += 1
+	d.sec_start = bar
+	long := drum_hash(d.sec_index, 301) < 0.4
+	d.sec_len = long ? 12 : 8
+	d.sec_space = long && drum_hash(d.sec_index, 302) < 0.6 ? 2 : 1
+	// A different fill from last time.
+	next := int(drum_hash(d.sec_index, 303) * (FILL_COUNT - 1))
+	d.fill = (d.fill + 1 + next) % FILL_COUNT
+}
+
+// The patterns: 16 steps to a bar, 4 to a phrase, and (once the full drums
+// are in) sections of 8 or 12 bars.
 schedule_step :: proc(d: ^Drums, at: i64) {
 	i := d.step % 16
 	bar := d.step / 16
-	phrase_bar := bar % 4
-	section_bar := bar % 8
 	dens, spd := d.src.density, d.src.speed
 
 	heart  := 1 - 0.5 * ramp(spd, 0.1, 0.5) // recedes as the full dons arrive
@@ -229,72 +271,93 @@ schedule_step :: proc(d: ^Drums, at: i64) {
 	top    := ramp(spd, 0.85, 1.0)
 	half   := i64(drum_step_samples(spd) / 2)
 
-	// The top-speed tremolo: a roll in 32nds that swells over each section
-	// and keeps going through the break, so the silence still has a pulse.
+	// Sections: start at a bar line once the full drums are in. The first is
+	// a lead-in, one groove bar and a fill, so the first space has something
+	// to land from.
+	if i == 0 {
+		if !d.in_sections && dons > 0.5 {
+			d.in_sections = true
+			d.sec_index = 0
+			d.sec_start = bar
+			d.sec_len = 2
+			d.sec_space = 0
+			d.fill = int(drum_hash(bar, 300) * FILL_COUNT)
+		} else if d.in_sections && bar - d.sec_start >= d.sec_len {
+			begin_section(d, bar)
+		}
+	}
+	sb := bar - d.sec_start // bar within the section
+	pos := f32(sb * 16 + i) / f32(max(d.sec_len, 1) * 16)
+	if !d.in_sections {
+		sb = -1
+		pos = f32(bar % 8 * 16 + i) / 128
+	}
+
+	// The top-speed tremolo: a roll in 32nds that swells over each section,
+	// so there's always a pulse, even in the space.
 	if top > 0.02 {
-		pos := f32(section_bar * 16 + i) / 128
-		swell := 0.35 + 0.65 * pos * pos // builds toward the big fill
+		swell := 0.35 + 0.65 * pos * pos
 		g := DRUM_TREMOLO * top * swell
 		drum_hit(d, .Roll, at, g * (0.85 + 0.15 * f32(i % 2)))
 		drum_hit(d, .Roll, at + half, g * 0.8)
 	}
 
-	sections := dons > 0.5
-	// The break: the big drum, then near-silence. Only a rim call answers.
-	if sections && section_bar == 6 {
-		switch i {
-		case 0:  drum_hit(d, .Odaiko, at, 1.1)
-		case 12: drum_hit(d, .Ka, at, 0.55)
-		case 14: drum_hit(d, .Ka, at, 0.7)
+	if d.in_sections {
+		// The landing: the big drum, flammed, with a don under it.
+		if sb == 0 && i == 0 && d.sec_index > 0 {
+			flam(d, .Odaiko, at, 1.25)
+			drum_hit(d, .Don, at + i64(DRUM_FLAM * AUDIO_RATE), 0.9)
+			return
 		}
-		return
-	}
-	// The big fill: a whole bar that builds, a gasp, and a last hit.
-	if sections && section_bar == 7 {
-		u := f32(i) / 15
-		switch {
-		case i < 8:
-			if i % 2 == 0 do drum_hit(d, .Don, at, 0.55 + 0.3 * u)
-			else do drum_hit(d, .Ka, at, 0.35 + 0.35 * u)
-		case i < 12:
-			drum_hit(d, .Don, at, 0.8 + 0.2 * u)
-			drum_hit(d, .Don, at + half, 0.6 + 0.2 * u) // doubled: a flurry
-		case i < 14:
-			drum_hit(d, .Don, at, 1.05)
-			drum_hit(d, .Ka, at, 0.8)
-		case i == 14: // the gasp
-		case i == 15:
-			drum_hit(d, .Odaiko, at, 0.8)
-			drum_hit(d, .Don, at, 1.15)
+		// Space: just a pulse while the big drum rings out. The heartbeat,
+		// and before the tremolo exists, a soft roll rising into the rebuild.
+		if sb < d.sec_space {
+			last := sb == d.sec_space - 1
+			switch i {
+			case 0, 8:  drum_hit(d, .Don_Soft, at, 0.75)
+			case 2, 10: drum_hit(d, .Don_Soft, at, 0.5)
+			}
+			if last && i >= 8 && top < 0.5 {
+				u := f32(i - 8) / 7
+				g := (0.12 + 0.35 * u * u) * (1 - top)
+				drum_hit(d, .Roll, at, g)
+				drum_hit(d, .Roll, at + half, g * 0.85)
+			}
+			if last && i == 14 do drum_hit(d, .Ka, at, 0.5) // a call: here we go
+			return
 		}
-		return
+		// The fill that ends the section.
+		if sb == d.sec_len - 1 {
+			if play_fill(d, d.fill, i, at, half) do return
+		}
+		// Rebuild after the space: rims, then sticks, then the dons.
+		since := sb - d.sec_space
+		if since == 0 {
+			sticks *= i >= 8 ? 0.6 : 0
+			dons = 0
+			double = 0
+		} else if since == 1 {
+			double *= 0.5
+		}
 	}
 
 	// Short fills end other phrases (and every other bar once in double
-	// time): don ka don-don, building.
-	fill_bar := phrase_bar == 3 || (double > 0.5 && phrase_bar == 1)
-	if fill_bar && fills > 0.05 && i >= 12 {
-		switch i {
-		case 12: drum_hit(d, .Don, at, 0.85 * fills)
-		case 13: drum_hit(d, .Ka, at, 0.7 * fills)
-		case 14:
-			drum_hit(d, .Don, at, 0.9 * fills)
-			drum_hit(d, .Don, at + half, 0.7 * fills)
-		case 15:
-			drum_hit(d, .Don, at, 1.05 * fills)
-			drum_hit(d, .Ka, at, 0.6 * fills)
+	// time), varied, and sometimes left out.
+	phrase_end := bar % 4 == 3 || (double > 0.5 && bar % 2 == 1)
+	if d.in_sections do phrase_end = (sb + 1) % 4 == 0 && sb < d.sec_len - 1
+	if phrase_end && fills > 0.05 && i >= 12 {
+		variant := int(drum_hash(bar, 401) * 4)
+		if variant < 3 {
+			short_fill(d, variant, i, at, half, fills)
+			if i % 2 == 0 do drum_hit(d, .Don_Soft, at, 0.4 * heart)
+			return
 		}
-		// The quiet layers carry on underneath.
-		if i % 2 == 0 do drum_hit(d, .Don_Soft, at, 0.4 * heart)
-		return
 	}
 
-	// The big drum: opens the run, and once things speed up, every phrase,
-	// hardest at the top of a section.
+	// The big drum opens the run, and before sections, every phrase.
 	if i == 0 {
-		if d.step == 0 do drum_hit(d, .Odaiko, at, 1.0)
-		else if section_bar == 0 do drum_hit(d, .Odaiko, at, 1.2 * ramp(spd, 0.05, 0.3))
-		else if phrase_bar == 0 do drum_hit(d, .Odaiko, at, 0.9 * ramp(spd, 0.1, 0.4))
+		if d.step == 0 do flam(d, .Odaiko, at, 1.0)
+		else if !d.in_sections && bar % 4 == 0 do drum_hit(d, .Odaiko, at, 0.9 * ramp(spd, 0.1, 0.4))
 	}
 
 	// Heartbeat: lub-dub, twice a bar.
@@ -349,6 +412,101 @@ schedule_step :: proc(d: ^Drums, at: i64) {
 		if d.accent_age >= 2 {
 			d.accent = 0
 			drum_hit(d, .Ka, at, DRUM_ACCENT * 0.6)
+		}
+	}
+}
+
+// The last bar of a section. Returns false where the groove should play
+// instead (the first half of the half-bar fills).
+play_fill :: proc(d: ^Drums, fill, i: int, at, half: i64) -> bool {
+	switch fill {
+	case 0: // call and response: rim asks, drum answers, a breath, then land
+		switch i {
+		case 0:  drum_hit(d, .Don, at, 0.9)
+		case 3:  drum_hit(d, .Ka, at, 0.6)
+		case 4:  drum_hit(d, .Ka, at, 0.75)
+		case 6:  drum_hit(d, .Don, at, 0.85)
+		case 8:  drum_hit(d, .Ka, at, 0.7)
+		case 9:  drum_hit(d, .Ka, at, 0.55)
+		case 10: drum_hit(d, .Don, at, 0.95)
+		case 12: flam(d, .Don, at, 1.05)
+		case 13: drum_hit(d, .Don, at, 0.8)
+		}
+		return true
+	case 1: // stop-time: the groove, one huge unison hit, then nothing
+		if i < 8 do return false
+		if i == 8 {
+			flam(d, .Don, at, 1.1)
+			drum_hit(d, .Ka, at, 0.8)
+			drum_hit(d, .Odaiko, at, 0.7)
+		}
+		return true
+	case 2: // a rolling build with uneven accents
+		if i < 8 do return false
+		switch i {
+		case 8:  drum_hit(d, .Don, at, 0.75)
+		case 9:  drum_hit(d, .Don, at, 0.45)
+		case 10: drum_hit(d, .Don, at, 0.85)
+		case 11: drum_hit(d, .Ka, at, 0.55)
+		case 12:
+			drum_hit(d, .Don, at, 0.95)
+			drum_hit(d, .Don, at + half, 0.55)
+		case 13:
+			drum_hit(d, .Don, at, 0.7)
+			drum_hit(d, .Don, at + half, 0.8)
+		case 14: drum_hit(d, .Ka, at, 0.85)
+		case 15: flam(d, .Don, at, 1.1)
+		}
+		return true
+	case 3: // three against four: dotted 8ths across the bar
+		switch i {
+		case 0:  drum_hit(d, .Don, at, 0.95)
+		case 3:  drum_hit(d, .Ka, at, 0.6)
+		case 6:  drum_hit(d, .Don, at, 0.85)
+		case 9:  drum_hit(d, .Don, at, 0.9)
+		case 12: drum_hit(d, .Ka, at, 0.75)
+		case 14: drum_hit(d, .Don, at, 1.0)
+		case 15: drum_hit(d, .Don, at, 0.75)
+		}
+		return true
+	case 4: // heavy and sparse: room between every blow
+		switch i {
+		case 0:  flam(d, .Odaiko, at, 0.9)
+		case 6:  drum_hit(d, .Don, at, 1.0)
+		case 10: drum_hit(d, .Don, at, 0.9)
+		case 12: drum_hit(d, .Don, at, 1.05)
+		case 14: drum_hit(d, .Ka, at, 0.7)
+		}
+		return true
+	}
+	return false
+}
+
+short_fill :: proc(d: ^Drums, variant, i: int, at, half: i64, g: f32) {
+	switch variant {
+	case 0: // don ka don-don don
+		switch i {
+		case 12: drum_hit(d, .Don, at, 0.85 * g)
+		case 13: drum_hit(d, .Ka, at, 0.7 * g)
+		case 14:
+			drum_hit(d, .Don, at, 0.9 * g)
+			drum_hit(d, .Don, at + half, 0.65 * g)
+		case 15: drum_hit(d, .Don, at, 1.0 * g)
+		}
+	case 1: // ka ka don, and a rest
+		switch i {
+		case 12: drum_hit(d, .Ka, at, 0.7 * g)
+		case 13: drum_hit(d, .Ka, at, 0.55 * g)
+		case 14: drum_hit(d, .Don, at, 0.95 * g)
+		}
+	case 2: // a late flurry
+		switch i {
+		case 14:
+			drum_hit(d, .Don, at, 0.8 * g)
+			drum_hit(d, .Don, at + half, 0.6 * g)
+		case 15:
+			drum_hit(d, .Don, at, 0.95 * g)
+			drum_hit(d, .Ka, at + half, 0.5 * g)
 		}
 	}
 }

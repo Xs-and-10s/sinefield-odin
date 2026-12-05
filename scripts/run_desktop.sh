@@ -55,9 +55,26 @@ else
 	fi
 fi
 
-EXTRA=()
+LDFLAGS=""
 if [[ -n "$LIB_DIR" ]]; then
-	EXTRA+=(-extra-linker-flags:"-L$LIB_DIR -Wl,-rpath,$RPATH")
+	LDFLAGS="-L$LIB_DIR -Wl,-rpath,$RPATH"
 fi
 
-exec "$ODIN" run "$ROOT/src" "${OPT[@]}" -vet ${EXTRA[@]+"${EXTRA[@]}"} -out:"$OUT_DIR/sinefield"
+# The Daily Race needs the Rust bridge (bridge/). SINEFIELD_NET=0 leaves it
+# out: no Rust needed, and the Daily Race button just says OFFLINE.
+DEFINES=()
+if [[ "${SINEFIELD_NET:-1}" == "0" ]]; then
+	DEFINES+=(-define:SINEFIELD_NET=false)
+else
+	command -v cargo >/dev/null || die "cargo not found (install Rust from rustup.rs), or run with SINEFIELD_NET=0"
+	cargo build --release --manifest-path "$ROOT/bridge/Cargo.toml" --target-dir "$ROOT/build/bridge"
+	LDFLAGS="$LDFLAGS -L$ROOT/build/bridge/release"
+fi
+# A local server instead of Maincloud: SINEFIELD_URI=http://localhost:3000
+[[ -n "${SINEFIELD_URI:-}" ]] && DEFINES+=(-define:SINEFIELD_URI="$SINEFIELD_URI")
+[[ -n "${SINEFIELD_DB:-}" ]] && DEFINES+=(-define:SINEFIELD_DB="$SINEFIELD_DB")
+
+EXTRA=()
+[[ -n "$LDFLAGS" ]] && EXTRA+=(-extra-linker-flags:"$LDFLAGS")
+
+exec "$ODIN" run "$ROOT/src" "${OPT[@]}" -vet ${DEFINES[@]+"${DEFINES[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} -out:"$OUT_DIR/sinefield"

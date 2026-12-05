@@ -22,6 +22,7 @@ import "core:strings"
 import sdl "vendor:sdl3"
 
 import "game"
+import "net"
 
 IS_IOS     :: ODIN_PLATFORM_SUBTARGET_IOS
 IS_ANDROID :: ODIN_PLATFORM_SUBTARGET == .Android
@@ -40,6 +41,7 @@ App :: struct {
 	prefs_path: cstring, // settings file in the app's private folder
 	next_latency_check: u64, // ns
 	last_latency:       f64, // s
+	net:                Net, // Daily Race connection (daily.odin)
 }
 
 app_init :: proc "c" (appstate: ^rawptr, argc: c.int, argv: [^]cstring) -> sdl.AppResult {
@@ -113,6 +115,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	if app.paused do return .CONTINUE
 
 	game.update(&app.game, dt)
+	net_pump(app)
 	game.draw(&app.game, app.renderer)
 	update_audio_latency(app, now)
 	game.audio_pump(&app.audio, &app.game)
@@ -172,6 +175,7 @@ app_quit :: proc "c" (appstate: rawptr, result: sdl.AppResult) {
 	if app == nil do return
 	context = app.ctx
 
+	net.disconnect()
 	game.audio_quit(&app.audio)
 	if app.renderer != nil do sdl.DestroyRenderer(app.renderer)
 	if app.window != nil do sdl.DestroyWindow(app.window)

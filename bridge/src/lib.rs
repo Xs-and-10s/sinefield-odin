@@ -1,933 +1,404 @@
-use bevy::{
-    color::palettes::css::BLACK,
-    prelude::*,
-    sprite::Anchor,
-    window::{ScreenEdge, WindowMode},
-    winit::WinitSettings,
-};
+//! The bridge between the Odin game and SpacetimeDB.
+//!
+//! Odin links this as a static library and calls the `sf_*` functions below,
+//! all from its main thread. The SpacetimeDB SDK runs the connection on its
+//! own background thread; everything it hears is turned into an `SfEvent` and
+//! queued, and the game drains the queue once a frame with `sf_poll`. Nothing
+//! ever calls back into Odin, so the game never runs on another thread.
+//!
+//! Strings cross the boundary as fixed-size, NUL-terminated byte arrays, so
+//! neither side owns the other's memory. Functions return 1 for success and 0
+//! for failure unless noted.
 
-const TICK_SECONDS: f32 = 0.05;
-const PLAYER_HALF_SIZE: f32 = 10.0;
-const MINE_HALF_SIZE: f32 = 12.0;
-const EXPLOSION_RADIUS: f32 = MINE_HALF_SIZE * 7.2;
-const MINE_START_X: f32 = 390.0;
-const MINE_REMOVE_X: f32 = -430.0;
-const MINE_SCORE_X: f32 = -300.0;
-const FIELD_HEIGHT: f32 = 720.0;
-const PLAYER_X: f32 = -230.0;
-const BASE_AMPLITUDE: f32 = 88.0;
-const BASE_FREQUENCY_HZ: f32 = 0.55;
-const MINE_START_SPEED: f32 = 92.0;
-const MINE_MAX_SPEED: f32 = 210.0;
-const SPAWN_INTERVAL_START_MS: u64 = 1250;
-const SPAWN_INTERVAL_MIN_MS: u64 = 460;
-const KEYBOARD_AXIS_SPEED: f32 = 520.0;
-const GRID_SPACING: f32 = 48.0;
+mod module_bindings;
 
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum AppMode {
-    Menu,
-    Solo,
-    GameOver,
-}
+use std::collections::VecDeque;
+use std::ffi::{CStr, c_char};
+use std::sync::{Arc, Mutex, MutexGuard};
 
-#[derive(Resource)]
-struct LocalRun {
-    mode: AppMode,
-    score: u32,
-    axis_y: f32,
-    sine_y: f32,
-    amplitude: f32,
-    phase: f32,
-    mine_speed: f32,
-    spawn_interval_ms: u64,
-    ticks_until_spawn: u32,
-    tick_accumulator: f32,
-    last_pointer_y: Option<f32>,
-    next_mine_id: u32,
-    rng: TinyRng,
-    shake_remaining: f32,
-    shake_strength: f32,
-    shake_seed: f32,
-}
+use module_bindings::*;
+use spacetimedb_sdk::{DbContext, Identity, Table};
 
-impl Default for LocalRun {
-    fn default() -> Self {
-        Self {
-            mode: AppMode::Menu,
-            score: 0,
-            axis_y: 0.0,
-            sine_y: 0.0,
-            amplitude: BASE_AMPLITUDE,
-            phase: 0.0,
-            mine_speed: MINE_START_SPEED,
-            spawn_interval_ms: SPAWN_INTERVAL_START_MS,
-            ticks_until_spawn: 1,
-            tick_accumulator: 0.0,
-            last_pointer_y: None,
-            next_mine_id: 1,
-            rng: TinyRng::new(0x51A3_EF17_8302_1701),
-            shake_remaining: 0.0,
-            shake_strength: 0.0,
-            shake_seed: 0.0,
-        }
-    }
-}
+pub const SF_NONE: i32 = 0;
+/// Connected. `text` is unused; read the token with `sf_token` to save it.
+pub const SF_CONNECTED: i32 = 1;
+/// The connection closed. `text` says why, if known.
+pub const SF_DISCONNECTED: i32 = 2;
+/// Couldn't connect at all. `text` says why.
+pub const SF_CONNECT_ERROR: i32 = 3;
+/// Today's race is ready: `day` and `seed` are set, ghosts and board are loaded.
+pub const SF_DAILY_READY: i32 = 4;
+/// `sf_start_daily` failed. `text` says why.
+pub const SF_DAILY_ERROR: i32 = 5;
+/// The run was saved (or a better one already was). Refresh the board.
+pub const SF_RUN_SAVED: i32 = 6;
+/// The server turned the run down. `text` says why.
+pub const SF_RUN_REJECTED: i32 = 7;
 
-#[derive(Resource)]
-struct GameAssets {
-    player_mesh: Handle<Mesh>,
-    player_glow_mesh: Handle<Mesh>,
-    mine_mesh: Handle<Mesh>,
-    mine_glow_mesh: Handle<Mesh>,
-    cross_horizontal_mesh: Handle<Mesh>,
-    cross_vertical_mesh: Handle<Mesh>,
-    explosion_mesh: Handle<Mesh>,
-    grid_vertical_mesh: Handle<Mesh>,
-    grid_horizontal_mesh: Handle<Mesh>,
-    player_material: Handle<ColorMaterial>,
-    player_glow_material: Handle<ColorMaterial>,
-    mine_material: Handle<ColorMaterial>,
-    mine_glow_material: Handle<ColorMaterial>,
-    cross_material: Handle<ColorMaterial>,
-    explosion_material: Handle<ColorMaterial>,
-    grid_material: Handle<ColorMaterial>,
-    axis_material: Handle<ColorMaterial>,
-}
+pub const SF_TEXT: usize = 128;
+pub const SF_NAME: usize = 24;
 
-#[derive(Component)]
-struct Sineball;
-
-#[derive(Component)]
-struct SineballGlow;
-
-#[derive(Component)]
-struct Mine {
-    id: u32,
-    logical_position: Vec2,
-    scored: bool,
-}
-
-#[derive(Component)]
-struct MineVisual {
-    mine_id: u32,
-}
-
-#[derive(Component)]
-struct MineGlow {
-    mine_id: u32,
-}
-
-#[derive(Component)]
-struct AxisLine;
-
-#[derive(Component)]
-struct ScoreText;
-
-#[derive(Component)]
-struct StatusText;
-
-#[derive(Component)]
-struct MenuText;
-
-#[derive(Component)]
-struct Star {
-    speed_multiplier: f32,
-    wrap_width: f32,
-}
-
-#[derive(Component)]
-struct Explosion {
-    age: f32,
-    duration: f32,
-    radius: f32,
-}
-
-#[derive(Component)]
-struct ExplosionFragment {
-    direction: Vec2,
-    distance: f32,
-    spin: f32,
-}
-
+#[repr(C)]
 #[derive(Clone, Copy)]
-struct TinyRng {
-    state: u64,
+pub struct SfEvent {
+    pub kind: i32,
+    pub day: u32,
+    pub seed: u64,
+    pub text: [u8; SF_TEXT],
 }
 
-impl TinyRng {
-    fn new(seed: u64) -> Self {
-        Self { state: seed }
+impl SfEvent {
+    fn new(kind: i32) -> Self {
+        SfEvent { kind, day: 0, seed: 0, text: [0; SF_TEXT] }
     }
-
-    fn next_f32(&mut self) -> f32 {
-        self.state ^= self.state << 13;
-        self.state ^= self.state >> 7;
-        self.state ^= self.state << 17;
-        (self.state as u32) as f32 / u32::MAX as f32
-    }
-
-    fn range(&mut self, min: f32, max: f32) -> f32 {
-        min + (max - min) * self.next_f32()
+    fn with_text(kind: i32, text: &str) -> Self {
+        let mut e = SfEvent::new(kind);
+        put_str(&mut e.text, text);
+        e
     }
 }
 
-#[bevy_main]
-pub fn main() {
-    App::new()
-        .insert_resource(ClearColor(Color::srgb(0.015, 0.02, 0.035)))
-        .init_resource::<LocalRun>()
-        .add_plugins(DefaultPlugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: "Sinefield".to_string(),
-                resizable: false,
-                mode: WindowMode::BorderlessFullscreen(MonitorSelection::Primary),
-                prefers_home_indicator_hidden: true,
-                prefers_status_bar_hidden: true,
-                preferred_screen_edges_deferring_system_gestures: ScreenEdge::Bottom,
-                ..default()
-            }),
-            ..default()
-        }))
-        .insert_resource(WinitSettings::mobile())
-        .add_systems(Startup, setup)
-        .add_systems(
-            Update,
-            (handle_start_restart_input, handle_solo_input, tick_solo_run).chain(),
-        )
-        .add_systems(
-            Update,
-            (
-                animate_menu_sineball,
-                sync_sineball_view,
-                sync_mine_views,
-                sync_axis_line,
-                animate_starfield,
-                animate_mine_pulse,
-                animate_explosions,
-                animate_camera_shake,
-                update_hud,
-                layout_world_text,
-            ),
-        )
-        .run();
+/// One run on today's board, or one ghost.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SfRun {
+    pub name: [u8; SF_NAME],
+    pub distance: f32,
+    pub score: u32,
+    pub color: u8,
+    /// 1 if this is the local player's run.
+    pub me: u8,
+    /// Number of path bytes (for ghosts).
+    pub path_len: u32,
 }
 
-fn setup(
-    mut commands: Commands,
-    mut meshes: ResMut<Assets<Mesh>>,
-    mut materials: ResMut<Assets<ColorMaterial>>,
-) {
-    commands.spawn(Camera2d);
-
-    let assets = GameAssets {
-        player_mesh: meshes.add(Rectangle::new(
-            PLAYER_HALF_SIZE * 2.0,
-            PLAYER_HALF_SIZE * 2.0,
-        )),
-        player_glow_mesh: meshes.add(Rectangle::new(52.0, 52.0)),
-        mine_mesh: meshes.add(Rectangle::new(MINE_HALF_SIZE * 2.0, MINE_HALF_SIZE * 2.0)),
-        mine_glow_mesh: meshes.add(Rectangle::new(54.0, 54.0)),
-        cross_horizontal_mesh: meshes.add(Rectangle::new(MINE_HALF_SIZE * 2.0, 2.0)),
-        cross_vertical_mesh: meshes.add(Rectangle::new(2.0, MINE_HALF_SIZE * 2.0)),
-        explosion_mesh: meshes.add(Rectangle::new(44.0, 44.0)),
-        grid_vertical_mesh: meshes.add(Rectangle::new(1.0, 1800.0)),
-        grid_horizontal_mesh: meshes.add(Rectangle::new(2400.0, 1.0)),
-        player_material: materials.add(Color::srgb(0.25, 1.0, 0.78)),
-        player_glow_material: materials.add(Color::srgba(0.25, 1.0, 0.78, 0.18)),
-        mine_material: materials.add(Color::srgb(1.0, 0.22, 0.34)),
-        mine_glow_material: materials.add(Color::srgba(1.0, 0.22, 0.34, 0.18)),
-        cross_material: materials.add(Color::from(BLACK)),
-        explosion_material: materials.add(Color::srgba(1.0, 0.22, 0.34, 0.9)),
-        grid_material: materials.add(Color::srgba(0.12, 0.32, 0.38, 0.11)),
-        axis_material: materials.add(Color::srgba(0.4, 0.9, 1.0, 0.34)),
-    };
-
-    spawn_background(&mut commands, &assets);
-    spawn_sineball(&mut commands, &assets);
-    spawn_hud(&mut commands);
-    commands.insert_resource(assets);
+fn put_str<const N: usize>(dst: &mut [u8; N], s: &str) {
+    // Truncate on a char boundary and always leave room for the NUL.
+    let mut n = s.len().min(N - 1);
+    while !s.is_char_boundary(n) {
+        n -= 1;
+    }
+    dst[..n].copy_from_slice(&s.as_bytes()[..n]);
+    dst[n..].fill(0);
 }
 
-fn spawn_background(commands: &mut Commands, assets: &GameAssets) {
-    for x in (-24..=24).map(|step| step as f32 * GRID_SPACING) {
-        commands.spawn((
-            Mesh2d(assets.grid_vertical_mesh.clone()),
-            MeshMaterial2d(assets.grid_material.clone()),
-            Transform::from_xyz(x, 0.0, -10.0),
-        ));
-    }
+const MAX_GHOSTS: usize = 5;
 
-    for y in (-18..=18).map(|step| step as f32 * GRID_SPACING) {
-        commands.spawn((
-            Mesh2d(assets.grid_horizontal_mesh.clone()),
-            MeshMaterial2d(assets.grid_material.clone()),
-            Transform::from_xyz(0.0, y, -10.0),
-        ));
-    }
-
-    commands.spawn((
-        Mesh2d(assets.grid_horizontal_mesh.clone()),
-        MeshMaterial2d(assets.axis_material.clone()),
-        Transform::from_xyz(0.0, 0.0, -9.0),
-        AxisLine,
-    ));
-
-    let mut rng = TinyRng::new(0x8302_1701);
-    for index in 0..184 {
-        let size = rng.range(1.2, 4.8);
-        let x = rng.range(-640.0, 640.0);
-        let y = rng.range(-420.0, 420.0);
-        let material = if index % 5 == 0 {
-            assets.player_glow_material.clone()
-        } else {
-            assets.grid_material.clone()
-        };
-        commands.spawn((
-            Mesh2d(assets.cross_vertical_mesh.clone()),
-            MeshMaterial2d(material),
-            Transform {
-                translation: Vec3::new(x, y, -8.0),
-                scale: Vec3::new(size, size, 1.0),
-                ..default()
-            },
-            Star {
-                speed_multiplier: rng.range(1.1, 5.4),
-                wrap_width: 1280.0,
-            },
-        ));
-    }
+#[derive(Default)]
+struct Shared {
+    events: VecDeque<SfEvent>,
+    identity: Option<Identity>,
+    token: String,
+    /// The day whose runs we're subscribed to.
+    day: Option<u32>,
 }
 
-fn spawn_sineball(commands: &mut Commands, assets: &GameAssets) {
-    commands.spawn((
-        Mesh2d(assets.player_glow_mesh.clone()),
-        MeshMaterial2d(assets.player_glow_material.clone()),
-        Transform::from_xyz(PLAYER_X, 0.0, 0.0),
-        SineballGlow,
-    ));
-    commands.spawn((
-        Mesh2d(assets.player_mesh.clone()),
-        MeshMaterial2d(assets.player_material.clone()),
-        Transform::from_xyz(PLAYER_X, 0.0, 2.0),
-        Sineball,
-    ));
+struct Bridge {
+    conn: DbConnection,
+    shared: Arc<Mutex<Shared>>,
+    ghosts: Vec<DailyRun>,
 }
 
-fn spawn_hud(commands: &mut Commands) {
-    commands.spawn((
-        Text2d::new("SCORE 0"),
-        TextFont {
-            font_size: FontSize::Px(26.0),
-            ..default()
-        },
-        TextColor(Color::srgba(0.86, 0.98, 1.0, 0.95)),
-        Anchor::TOP_LEFT,
-        Transform::from_xyz(0.0, 0.0, 20.0),
-        ScoreText,
-    ));
+static BRIDGE: Mutex<Option<Bridge>> = Mutex::new(None);
 
-    commands.spawn((
-        Text2d::new("SELECT MODE"),
-        TextFont {
-            font_size: FontSize::Px(18.0),
-            ..default()
-        },
-        TextColor(Color::srgba(0.86, 0.98, 1.0, 0.76)),
-        Anchor::TOP_LEFT,
-        Transform::from_xyz(0.0, 0.0, 20.0),
-        StatusText,
-    ));
-
-    commands.spawn((
-        Text2d::new("SINEFIELD\nSOLO"),
-        TextFont {
-            font_size: FontSize::Px(40.0),
-            ..default()
-        },
-        TextColor(Color::srgb(0.25, 1.0, 0.78)),
-        TextLayout::justify(Justify::Center),
-        Anchor::CENTER,
-        Transform::from_xyz(0.0, 0.0, 20.0),
-        MenuText,
-    ));
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn handle_start_restart_input(
-    mut commands: Commands,
-    mut run: ResMut<LocalRun>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    touches: Res<Touches>,
-    mines: Query<Entity, With<Mine>>,
-    mine_visuals: Query<Entity, Or<(With<MineVisual>, With<MineGlow>)>>,
-    explosions: Query<Entity, Or<(With<Explosion>, With<ExplosionFragment>)>>,
-) {
-    if run.mode == AppMode::Solo {
-        return;
-    }
-
-    let pressed = keys.just_pressed(KeyCode::Space)
-        || keys.just_pressed(KeyCode::Enter)
-        || mouse.just_pressed(MouseButton::Left)
-        || touches.iter_just_pressed().next().is_some();
-
-    if !pressed {
-        return;
-    }
-
-    for entity in &mines {
-        commands.entity(entity).despawn();
-    }
-    for entity in &mine_visuals {
-        commands.entity(entity).despawn();
-    }
-    for entity in &explosions {
-        commands.entity(entity).despawn();
-    }
-
-    *run = LocalRun {
-        mode: AppMode::Solo,
-        rng: TinyRng::new(0x51A3_EF17_8302_1701),
-        ..default()
-    };
+fn push(shared: &Arc<Mutex<Shared>>, e: SfEvent) {
+    lock(shared).events.push_back(e);
 }
 
-fn handle_solo_input(
-    time: Res<Time>,
-    keys: Res<ButtonInput<KeyCode>>,
-    mouse: Res<ButtonInput<MouseButton>>,
-    touches: Res<Touches>,
-    windows: Query<&Window>,
-    mut run: ResMut<LocalRun>,
-) {
-    if run.mode != AppMode::Solo {
-        run.last_pointer_y = None;
-        return;
-    }
-
-    let pointer_y = active_pointer_y(&windows, &mouse, &touches);
-    if let Some(axis_y) = pointer_y {
-        let input_delta = run
-            .last_pointer_y
-            .map(|last_y| axis_y - last_y)
-            .unwrap_or(0.0);
-        run.axis_y = clamp_axis_y(axis_y);
-        run.amplitude = update_amplitude(run.amplitude, input_delta);
-        run.last_pointer_y = Some(axis_y);
-        return;
-    }
-
-    run.last_pointer_y = None;
-    let mut direction = 0.0;
-    if keys.pressed(KeyCode::ArrowUp) || keys.pressed(KeyCode::KeyW) {
-        direction -= 1.0;
-    }
-    if keys.pressed(KeyCode::ArrowDown) || keys.pressed(KeyCode::KeyS) {
-        direction += 1.0;
-    }
-
-    if direction != 0.0 {
-        let input_delta = direction * KEYBOARD_AXIS_SPEED * time.delta_secs();
-        run.axis_y = clamp_axis_y(run.axis_y + input_delta);
-        run.amplitude = update_amplitude(run.amplitude, input_delta);
-    }
-}
-
-fn active_pointer_y(
-    windows: &Query<&Window>,
-    mouse: &ButtonInput<MouseButton>,
-    touches: &Touches,
-) -> Option<f32> {
-    if let Some(touch) = touches.iter().next() {
-        return Some(touch.position().y - window_height(windows) * 0.5);
-    }
-
-    if !mouse.pressed(MouseButton::Left) {
+unsafe fn str_arg<'a>(p: *const c_char) -> Option<&'a str> {
+    if p.is_null() {
         return None;
     }
+    unsafe { CStr::from_ptr(p) }.to_str().ok()
+}
 
-    let Ok(window) = windows.single() else {
-        return None;
+/// Opens the connection in the background. `uri` is like
+/// "https://maincloud.spacetimedb.com", `database` the name it was published
+/// under, `token` the one saved from last time (or empty for a new player).
+/// Watch for SF_CONNECTED or SF_CONNECT_ERROR.
+///
+/// # Safety
+/// All three must be NUL-terminated strings or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_connect(uri: *const c_char, database: *const c_char, token: *const c_char) -> i32 {
+    let (Some(uri), Some(database)) = (unsafe { str_arg(uri) }, unsafe { str_arg(database) }) else {
+        return 0;
     };
-    window
-        .cursor_position()
-        .map(|position| position.y - window.height() * 0.5)
-}
+    let token = unsafe { str_arg(token) }.filter(|t| !t.is_empty()).map(str::to_owned);
 
-fn window_height(windows: &Query<&Window>) -> f32 {
-    windows.single().map(Window::height).unwrap_or(FIELD_HEIGHT)
-}
+    sf_disconnect();
+    let shared = Arc::new(Mutex::new(Shared::default()));
 
-fn tick_solo_run(
-    mut commands: Commands,
-    time: Res<Time>,
-    assets: Res<GameAssets>,
-    mut run: ResMut<LocalRun>,
-    mut mines: Query<(Entity, &mut Mine)>,
-    mine_visuals: Query<(Entity, Option<&MineVisual>, Option<&MineGlow>)>,
-) {
-    if run.mode != AppMode::Solo {
-        return;
-    }
-
-    run.tick_accumulator += time.delta_secs();
-    while run.tick_accumulator >= TICK_SECONDS && run.mode == AppMode::Solo {
-        run.tick_accumulator -= TICK_SECONDS;
-        run.phase += BASE_FREQUENCY_HZ * std::f32::consts::TAU * TICK_SECONDS;
-        run.sine_y = run.axis_y + run.phase.sin() * run.amplitude;
-        run.amplitude = update_amplitude(run.amplitude, 0.0);
-
-        let mut collision: Option<(Entity, Vec2)> = None;
-        for (entity, mut mine) in &mut mines {
-            mine.logical_position.x -= run.mine_speed * TICK_SECONDS;
-
-            if !mine.scored && mine.logical_position.x < MINE_SCORE_X {
-                mine.scored = true;
-                run.score += 1;
-                tune_difficulty(&mut run);
+    let on_connect = {
+        let shared = shared.clone();
+        move |conn: &DbConnection, identity: Identity, token: &str| {
+            {
+                let mut s = lock(&shared);
+                s.identity = Some(identity);
+                s.token = token.to_owned();
             }
-
-            if mine.logical_position.x < MINE_REMOVE_X {
-                despawn_mine_visuals(&mut commands, &mine_visuals, mine.id);
-                commands.entity(entity).despawn();
-                continue;
-            }
-
-            if square_collision(
-                Vec2::new(PLAYER_X, run.sine_y),
-                PLAYER_HALF_SIZE,
-                mine.logical_position,
-                MINE_HALF_SIZE,
-            ) {
-                collision = Some((entity, mine.logical_position));
-            }
+            // Small, always-needed tables. A day's runs come later, once we
+            // know which day it is (see sf_start_daily).
+            conn.subscription_builder()
+                .subscribe(["SELECT * FROM daily_race", "SELECT * FROM player"]);
+            push(&shared, SfEvent::new(SF_CONNECTED));
         }
+    };
+    let on_error = {
+        let shared = shared.clone();
+        move |_: &ErrorContext, err: spacetimedb_sdk::Error| {
+            push(&shared, SfEvent::with_text(SF_CONNECT_ERROR, &err.to_string()));
+        }
+    };
+    let on_disconnect = {
+        let shared = shared.clone();
+        move |_: &ErrorContext, err: Option<spacetimedb_sdk::Error>| {
+            let why = err.map(|e| e.to_string()).unwrap_or_default();
+            push(&shared, SfEvent::with_text(SF_DISCONNECTED, &why));
+        }
+    };
 
-        if let Some((entity, mine_position)) = collision {
-            if let Ok((_, mine)) = mines.get(entity) {
-                despawn_mine_visuals(&mut commands, &mine_visuals, mine.id);
+    let conn = DbConnection::builder()
+        .with_uri(uri)
+        .with_database_name(database)
+        .with_token(token)
+        .on_connect(on_connect)
+        .on_connect_error(on_error)
+        .on_disconnect(on_disconnect)
+        .build();
+    let conn = match conn {
+        Ok(c) => c,
+        Err(e) => {
+            // No connection to hang the queue on: report it through sf_poll anyway.
+            lock(&ORPHAN_EVENTS).push_back(SfEvent::with_text(SF_CONNECT_ERROR, &e.to_string()));
+            return 0;
+        }
+    };
+    conn.run_threaded();
+    *lock(&BRIDGE) = Some(Bridge { conn, shared, ghosts: vec![] });
+    1
+}
+
+/// Events from a connection that never got built, so sf_poll can still report them.
+static ORPHAN_EVENTS: Mutex<VecDeque<SfEvent>> = Mutex::new(VecDeque::new());
+
+/// Closes the connection, if any.
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_disconnect() {
+    if let Some(b) = lock(&BRIDGE).take() {
+        let _ = b.conn.disconnect();
+    }
+}
+
+/// Takes the oldest event into `out`. Returns 1 if there was one.
+///
+/// # Safety
+/// `out` must point to a writable SfEvent.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_poll(out: *mut SfEvent) -> i32 {
+    if out.is_null() {
+        return 0;
+    }
+    let e = {
+        let orphan = lock(&ORPHAN_EVENTS).pop_front();
+        orphan.or_else(|| lock(&BRIDGE).as_ref().and_then(|b| lock(&b.shared).events.pop_front()))
+    };
+    match e {
+        Some(e) => {
+            unsafe { *out = e };
+            1
+        }
+        None => 0,
+    }
+}
+
+/// Copies the identity token into `buf` (NUL-terminated). Returns its length,
+/// or 0 if not connected yet. Save it and pass it to sf_connect next launch to
+/// stay the same player.
+///
+/// # Safety
+/// `buf` must have room for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_token(buf: *mut u8, cap: usize) -> usize {
+    let guard = lock(&BRIDGE);
+    let Some(b) = guard.as_ref() else { return 0 };
+    let token = lock(&b.shared).token.clone();
+    if buf.is_null() || token.len() + 1 > cap {
+        return 0;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(token.as_ptr(), buf, token.len());
+        *buf.add(token.len()) = 0;
+    }
+    token.len()
+}
+
+/// Asks the server for today's race and marks the start of a run. Answers
+/// with SF_DAILY_READY (once that day's runs are loaded) or SF_DAILY_ERROR.
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_start_daily() -> i32 {
+    let guard = lock(&BRIDGE);
+    let Some(b) = guard.as_ref() else { return 0 };
+    let shared = b.shared.clone();
+    let sent = b.conn.reducers.start_daily_then(move |ctx, result| match result {
+        Ok(Ok(())) => {
+            // The server makes today's row if needed; it's the newest one.
+            let Some(race) = ctx.db.daily_race().iter().max_by_key(|r| r.day) else {
+                push(&shared, SfEvent::with_text(SF_DAILY_ERROR, "no race for today"));
+                return;
+            };
+            let ready = SfEvent { day: race.day, seed: race.seed, ..SfEvent::new(SF_DAILY_READY) };
+            let subscribed = lock(&shared).day == Some(race.day);
+            if subscribed {
+                push(&shared, ready);
+                return;
             }
-            commands.entity(entity).despawn();
-            spawn_explosion(
-                &mut commands,
-                &assets,
-                logical_to_world(mine_position),
-                &mut run.rng,
-            );
-            run.mode = AppMode::GameOver;
-            run.shake_remaining = 0.52;
-            run.shake_strength = 7.0;
-            run.shake_seed += 19.31;
+            lock(&shared).day = Some(race.day);
+            let on_applied = {
+                let shared = shared.clone();
+                move |_: &SubscriptionEventContext| push(&shared, ready)
+            };
+            let on_error = {
+                let shared = shared.clone();
+                move |_: &ErrorContext, e: spacetimedb_sdk::Error| {
+                    push(&shared, SfEvent::with_text(SF_DAILY_ERROR, &e.to_string()))
+                }
+            };
+            ctx.subscription_builder()
+                .on_applied(on_applied)
+                .on_error(on_error)
+                .subscribe(format!("SELECT * FROM daily_run WHERE day = {}", race.day));
+        }
+        Ok(Err(e)) => push(&shared, SfEvent::with_text(SF_DAILY_ERROR, &e)),
+        Err(e) => push(&shared, SfEvent::with_text(SF_DAILY_ERROR, &e.to_string())),
+    });
+    sent.is_ok() as i32
+}
+
+/// Sends a finished run. Answers with SF_RUN_SAVED or SF_RUN_REJECTED.
+///
+/// # Safety
+/// `path` must point to `path_len` readable bytes (or be null with 0).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_submit_run(day: u32, distance: f32, score: u32, path: *const u8, path_len: usize) -> i32 {
+    let guard = lock(&BRIDGE);
+    let Some(b) = guard.as_ref() else { return 0 };
+    let path = if path.is_null() || path_len == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(path, path_len) }.to_vec()
+    };
+    let shared = b.shared.clone();
+    let sent = b.conn.reducers.submit_run_then(day, distance, score, path, move |_, result| match result {
+        Ok(Ok(())) => push(&shared, SfEvent::new(SF_RUN_SAVED)),
+        Ok(Err(e)) => push(&shared, SfEvent::with_text(SF_RUN_REJECTED, &e)),
+        Err(e) => push(&shared, SfEvent::with_text(SF_RUN_REJECTED, &e.to_string())),
+    });
+    sent.is_ok() as i32
+}
+
+/// The day's runs, best first.
+fn day_runs(b: &Bridge, day: u32) -> Vec<DailyRun> {
+    let mut runs: Vec<DailyRun> = b.conn.db.daily_run().iter().filter(|r| r.day == day).collect();
+    runs.sort_by(|a, b| b.distance.total_cmp(&a.distance));
+    runs
+}
+
+fn to_sf(b: &Bridge, r: &DailyRun, me: Option<Identity>) -> SfRun {
+    let mut out = SfRun {
+        name: [0; SF_NAME],
+        distance: r.distance,
+        score: r.score,
+        color: 0,
+        me: (Some(r.player) == me) as u8,
+        path_len: r.path.len() as u32,
+    };
+    if let Some(p) = b.conn.db.player().identity().find(&r.player) {
+        put_str(&mut out.name, &p.name);
+        out.color = p.color;
+    }
+    out
+}
+
+/// Fills `out` with up to `max` of the day's best runs, best first. Writes
+/// your place (1 = first, 0 = no run yet) and the number of runs today.
+/// Returns how many it wrote.
+///
+/// # Safety
+/// `out` must have room for `max` SfRuns; `rank` and `total` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_board(day: u32, out: *mut SfRun, max: usize, rank: *mut u32, total: *mut u32) -> usize {
+    let guard = lock(&BRIDGE);
+    let Some(b) = guard.as_ref() else { return 0 };
+    let me = lock(&b.shared).identity;
+    let runs = day_runs(b, day);
+    let my_rank = runs.iter().position(|r| Some(r.player) == me).map_or(0, |i| i + 1);
+    unsafe {
+        if !rank.is_null() {
+            *rank = my_rank as u32;
+        }
+        if !total.is_null() {
+            *total = runs.len() as u32;
+        }
+    }
+    let n = runs.len().min(max);
+    for (i, r) in runs.iter().take(n).enumerate() {
+        unsafe { *out.add(i) = to_sf(b, r, me) };
+    }
+    n
+}
+
+/// Picks up to 5 ghosts to race today: the runs just ahead of your best, or
+/// the top runs if you haven't played yet, never your own. Returns how many;
+/// read each with sf_ghost.
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_pick_ghosts(day: u32) -> usize {
+    let mut guard = lock(&BRIDGE);
+    let Some(b) = guard.as_mut() else { return 0 };
+    let me = lock(&b.shared).identity;
+    let runs = day_runs(b, day);
+    let mine = runs.iter().position(|r| Some(r.player) == me);
+    let others: Vec<DailyRun> = runs.into_iter().filter(|r| Some(r.player) != me).collect();
+    // Index of the first other run that is behind your best.
+    let split = mine.unwrap_or(others.len().min(MAX_GHOSTS));
+    let start = split.saturating_sub(MAX_GHOSTS);
+    let mut picked: Vec<DailyRun> = others[start..split.min(others.len())].to_vec();
+    // Not enough ahead of you: fill with the ones just behind.
+    for r in others.iter().skip(split) {
+        if picked.len() >= MAX_GHOSTS {
             break;
         }
-
-        maybe_spawn_mine(&mut commands, &assets, &mut run);
+        picked.push(r.clone());
     }
+    b.ghosts = picked;
+    b.ghosts.len()
 }
 
-fn despawn_mine_visuals(
-    commands: &mut Commands,
-    mine_visuals: &Query<(Entity, Option<&MineVisual>, Option<&MineGlow>)>,
-    mine_id: u32,
-) {
-    for (entity, visual, glow) in mine_visuals {
-        let visual_id = visual
-            .map(|item| item.mine_id)
-            .or_else(|| glow.map(|item| item.mine_id));
-        if visual_id == Some(mine_id) {
-            commands.entity(entity).despawn();
+/// Copies ghost `i` (from sf_pick_ghosts) into `info` and up to `cap` bytes
+/// of its path into `path`. Returns 1 if `i` exists.
+///
+/// # Safety
+/// `info` must be writable; `path` must have room for `cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_ghost(i: usize, info: *mut SfRun, path: *mut u8, cap: usize) -> i32 {
+    let guard = lock(&BRIDGE);
+    let Some(b) = guard.as_ref() else { return 0 };
+    let Some(g) = b.ghosts.get(i) else { return 0 };
+    let me = lock(&b.shared).identity;
+    let mut sf = to_sf(b, g, me);
+    let n = g.path.len().min(cap);
+    sf.path_len = n as u32;
+    unsafe {
+        if !info.is_null() {
+            *info = sf;
+        }
+        if !path.is_null() {
+            std::ptr::copy_nonoverlapping(g.path.as_ptr(), path, n);
         }
     }
-}
-
-fn maybe_spawn_mine(commands: &mut Commands, assets: &GameAssets, run: &mut LocalRun) {
-    if run.ticks_until_spawn > 0 {
-        run.ticks_until_spawn -= 1;
-        return;
-    }
-
-    let half_height = FIELD_HEIGHT * 0.5 - MINE_HALF_SIZE;
-    let y = run.rng.range(-half_height, half_height);
-    let mine_id = run.next_mine_id;
-    run.next_mine_id += 1;
-    spawn_mine(commands, assets, mine_id, Vec2::new(MINE_START_X, y));
-    run.ticks_until_spawn = spawn_ticks_for_interval(run.spawn_interval_ms);
-}
-
-fn spawn_mine(commands: &mut Commands, assets: &GameAssets, mine_id: u32, logical_position: Vec2) {
-    let world = logical_to_world(logical_position);
-    commands.spawn((
-        Transform::from_translation(world.extend(1.0)),
-        Mine {
-            id: mine_id,
-            logical_position,
-            scored: false,
-        },
-    ));
-    commands.spawn((
-        Mesh2d(assets.mine_glow_mesh.clone()),
-        MeshMaterial2d(assets.mine_glow_material.clone()),
-        Transform::from_translation(world.extend(0.4)),
-        MineGlow { mine_id },
-    ));
-    commands.spawn((
-        Mesh2d(assets.mine_mesh.clone()),
-        MeshMaterial2d(assets.mine_material.clone()),
-        Transform::from_translation(world.extend(1.0)),
-        MineVisual { mine_id },
-    ));
-    commands.spawn((
-        Mesh2d(assets.cross_horizontal_mesh.clone()),
-        MeshMaterial2d(assets.cross_material.clone()),
-        Transform::from_translation(world.extend(1.2)),
-        MineVisual { mine_id },
-    ));
-    commands.spawn((
-        Mesh2d(assets.cross_vertical_mesh.clone()),
-        MeshMaterial2d(assets.cross_material.clone()),
-        Transform::from_translation(world.extend(1.3)),
-        MineVisual { mine_id },
-    ));
-}
-
-fn sync_sineball_view(
-    run: Res<LocalRun>,
-    mut player: Query<&mut Transform, (With<Sineball>, Without<SineballGlow>)>,
-    mut glow: Query<&mut Transform, (With<SineballGlow>, Without<Sineball>)>,
-    mut visibility: Query<&mut Visibility, Or<(With<Sineball>, With<SineballGlow>)>>,
-) {
-    let visible = run.mode != AppMode::GameOver;
-    let logical_y = if run.mode == AppMode::Menu {
-        run.phase.sin() * BASE_AMPLITUDE
-    } else {
-        run.sine_y
-    };
-    let world = logical_to_world(Vec2::new(PLAYER_X, logical_y));
-
-    for mut transform in &mut player {
-        transform.translation.x = world.x;
-        transform.translation.y = world.y;
-    }
-    for mut transform in &mut glow {
-        transform.translation.x = world.x;
-        transform.translation.y = world.y;
-    }
-    for mut item_visibility in &mut visibility {
-        *item_visibility = if visible {
-            Visibility::Visible
-        } else {
-            Visibility::Hidden
-        };
-    }
-}
-
-fn sync_mine_views(
-    mines: Query<&Mine>,
-    mut visuals: Query<(&mut Transform, Option<&MineVisual>, Option<&MineGlow>)>,
-) {
-    for (mut transform, visual, glow) in &mut visuals {
-        let mine_id = visual
-            .map(|item| item.mine_id)
-            .or_else(|| glow.map(|item| item.mine_id));
-        let Some(mine_id) = mine_id else {
-            continue;
-        };
-        let Some(mine) = mines.iter().find(|mine| mine.id == mine_id) else {
-            continue;
-        };
-        let world = logical_to_world(mine.logical_position);
-        transform.translation.x = world.x;
-        transform.translation.y = world.y;
-    }
-}
-
-fn sync_axis_line(run: Res<LocalRun>, mut axis: Query<&mut Transform, With<AxisLine>>) {
-    for mut transform in &mut axis {
-        transform.translation.y = -run.axis_y;
-    }
-}
-
-fn animate_menu_sineball(time: Res<Time>, mut run: ResMut<LocalRun>) {
-    if run.mode != AppMode::Menu {
-        return;
-    }
-    run.phase += BASE_FREQUENCY_HZ * std::f32::consts::TAU * time.delta_secs();
-}
-
-fn animate_starfield(
-    time: Res<Time>,
-    run: Res<LocalRun>,
-    mut stars: Query<(&mut Transform, &Star)>,
-) {
-    let speed = run.mine_speed.max(MINE_START_SPEED);
-    for (mut transform, star) in &mut stars {
-        transform.translation.x -= speed * star.speed_multiplier * time.delta_secs();
-        if transform.translation.x < -star.wrap_width * 0.5 {
-            transform.translation.x += star.wrap_width;
-        }
-    }
-}
-
-fn animate_mine_pulse(time: Res<Time>, mut glows: Query<&mut Transform, With<MineGlow>>) {
-    let pulse = ((time.elapsed_secs() * std::f32::consts::TAU * 1.8).sin() + 1.0) * 0.5;
-    for mut transform in &mut glows {
-        let scale = 0.82 + pulse * 0.36;
-        transform.scale = Vec3::splat(scale);
-    }
-}
-
-fn animate_explosions(
-    mut commands: Commands,
-    time: Res<Time>,
-    mut materials: ResMut<Assets<ColorMaterial>>,
-    mut explosions: Query<
-        (
-            Entity,
-            &mut Explosion,
-            &mut Transform,
-            &MeshMaterial2d<ColorMaterial>,
-        ),
-        Without<ExplosionFragment>,
-    >,
-    mut fragments: Query<(Entity, &ExplosionFragment, &mut Transform), Without<Explosion>>,
-) {
-    for (entity, mut explosion, mut transform, material) in &mut explosions {
-        explosion.age += time.delta_secs();
-        let progress = (explosion.age / explosion.duration).clamp(0.0, 1.0);
-        let eased = 1.0 - (1.0 - progress).powi(3);
-        transform.scale = Vec3::splat(0.25 + eased * explosion.radius / 22.0);
-        if let Some(mut material) = materials.get_mut(&material.0) {
-            material.color = Color::srgba(1.0, 0.22, 0.34, (1.0 - progress) * 0.22);
-        }
-        if progress >= 1.0 {
-            commands.entity(entity).despawn();
-        }
-    }
-
-    for (entity, fragment, mut transform) in &mut fragments {
-        transform.translation +=
-            (fragment.direction * fragment.distance * time.delta_secs() * 2.6).extend(0.0);
-        transform.rotate_z(fragment.spin * time.delta_secs());
-        transform.scale *= 1.0 - time.delta_secs() * 1.4;
-        if transform.scale.x < 0.08 {
-            commands.entity(entity).despawn();
-        }
-    }
-}
-
-fn animate_camera_shake(
-    time: Res<Time>,
-    mut run: ResMut<LocalRun>,
-    mut cameras: Query<&mut Transform, With<Camera2d>>,
-) {
-    let Ok(mut camera) = cameras.single_mut() else {
-        return;
-    };
-    if run.shake_remaining <= 0.0 {
-        camera.translation.x = 0.0;
-        camera.translation.y = 0.0;
-        return;
-    }
-
-    run.shake_remaining = (run.shake_remaining - time.delta_secs()).max(0.0);
-    let envelope = run.shake_remaining / 0.52;
-    let sample = (time.elapsed_secs() + run.shake_seed) * 54.0;
-    camera.translation.x = (sample * 1.17).sin() * run.shake_strength * envelope;
-    camera.translation.y = (sample * 1.43).cos() * run.shake_strength * envelope;
-}
-
-fn update_hud(
-    run: Res<LocalRun>,
-    mut score: Query<&mut Text2d, With<ScoreText>>,
-    mut status: Query<&mut Text2d, (With<StatusText>, Without<ScoreText>)>,
-    mut menu: Query<
-        (&mut Text2d, &mut Visibility),
-        (With<MenuText>, Without<ScoreText>, Without<StatusText>),
-    >,
-) {
-    for mut text in &mut score {
-        text.0 = format!("SCORE {}", run.score);
-    }
-    for mut text in &mut status {
-        text.0 = match run.mode {
-            AppMode::Menu => "SELECT MODE".to_string(),
-            AppMode::Solo => String::new(),
-            AppMode::GameOver => "GAME OVER".to_string(),
-        };
-    }
-    for (mut text, mut visibility) in &mut menu {
-        match run.mode {
-            AppMode::Menu => {
-                text.0 = "SINEFIELD\nSOLO".to_string();
-                *visibility = Visibility::Visible;
-            }
-            AppMode::GameOver => {
-                text.0 = "TAP TO RETRY".to_string();
-                *visibility = Visibility::Visible;
-            }
-            AppMode::Solo => {
-                *visibility = Visibility::Hidden;
-            }
-        }
-    }
-}
-
-fn layout_world_text(
-    windows: Query<&Window>,
-    mut score: Query<&mut Transform, (With<ScoreText>, Without<StatusText>, Without<MenuText>)>,
-    mut status: Query<&mut Transform, (With<StatusText>, Without<ScoreText>, Without<MenuText>)>,
-    mut menu: Query<&mut Transform, (With<MenuText>, Without<ScoreText>, Without<StatusText>)>,
-) {
-    let Ok(window) = windows.single() else {
-        return;
-    };
-    let half_width = window.width() * 0.5;
-    let half_height = window.height() * 0.5;
-
-    for mut transform in &mut score {
-        transform.translation = Vec3::new(-half_width + 24.0, half_height - 18.0, 20.0);
-    }
-    for mut transform in &mut status {
-        transform.translation = Vec3::new(-half_width + 24.0, half_height - 50.0, 20.0);
-    }
-    for mut transform in &mut menu {
-        transform.translation = Vec3::new(0.0, half_height * 0.18, 20.0);
-    }
-}
-
-fn spawn_explosion(commands: &mut Commands, assets: &GameAssets, world: Vec2, rng: &mut TinyRng) {
-    commands.spawn((
-        Mesh2d(assets.explosion_mesh.clone()),
-        MeshMaterial2d(assets.explosion_material.clone()),
-        Transform::from_translation(world.extend(3.0)),
-        Explosion {
-            age: 0.0,
-            duration: 0.55,
-            radius: EXPLOSION_RADIUS,
-        },
-    ));
-
-    for index in 0..18 {
-        let angle = std::f32::consts::TAU * index as f32 / 18.0 + rng.range(-0.16, 0.16);
-        let direction = Vec2::new(angle.cos(), angle.sin());
-        commands.spawn((
-            Mesh2d(assets.explosion_mesh.clone()),
-            MeshMaterial2d(assets.explosion_material.clone()),
-            Transform {
-                translation: world.extend(3.5),
-                rotation: Quat::from_rotation_z(
-                    rng.range(-std::f32::consts::PI, std::f32::consts::PI),
-                ),
-                scale: Vec3::splat(rng.range(0.24, 0.44)),
-            },
-            ExplosionFragment {
-                direction,
-                distance: EXPLOSION_RADIUS * rng.range(0.78, 1.24),
-                spin: rng.range(-8.0, 8.0),
-            },
-        ));
-    }
-}
-
-fn tune_difficulty(run: &mut LocalRun) {
-    if run.spawn_interval_ms > SPAWN_INTERVAL_MIN_MS {
-        run.spawn_interval_ms = run
-            .spawn_interval_ms
-            .saturating_sub(18)
-            .max(SPAWN_INTERVAL_MIN_MS);
-    } else {
-        run.mine_speed = (run.mine_speed + 1.6).min(MINE_MAX_SPEED);
-    }
-}
-
-fn clamp_axis_y(axis_y: f32) -> f32 {
-    axis_y.clamp(-FIELD_HEIGHT * 0.45, FIELD_HEIGHT * 0.45)
-}
-
-fn update_amplitude(current_amplitude: f32, input_delta_y: f32) -> f32 {
-    (current_amplitude + input_delta_y.abs() * 0.05 - 0.55)
-        .clamp(BASE_AMPLITUDE, FIELD_HEIGHT * 0.30)
-}
-
-fn spawn_ticks_for_interval(spawn_interval_ms: u64) -> u32 {
-    ((spawn_interval_ms / 50).max(1)) as u32
-}
-
-fn square_collision(a: Vec2, a_half: f32, b: Vec2, b_half: f32) -> bool {
-    (a.x - b.x).abs() <= a_half + b_half && (a.y - b.y).abs() <= a_half + b_half
-}
-
-fn logical_to_world(logical: Vec2) -> Vec2 {
-    Vec2::new(logical.x, -logical.y)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn assert_approx_eq(actual: f32, expected: f32) {
-        assert!(
-            (actual - expected).abs() < 0.001,
-            "expected {actual} to be approximately {expected}"
-        );
-    }
-
-    #[test]
-    fn golden_input_tuning_matches_spacetimedb_server() {
-        assert_eq!(clamp_axis_y(500.0), 324.0);
-        assert_eq!(clamp_axis_y(-500.0), -324.0);
-        assert_eq!(clamp_axis_y(123.0), 123.0);
-
-        assert_eq!(update_amplitude(88.0, 0.0), 88.0);
-        assert_approx_eq(update_amplitude(100.0, 0.0), 99.45);
-        assert_approx_eq(update_amplitude(100.0, 40.0), 101.45);
-        assert_approx_eq(update_amplitude(400.0, 1000.0), 216.0);
-    }
-
-    #[test]
-    fn golden_difficulty_ramps_spawn_before_speed() {
-        assert_eq!(spawn_ticks_for_interval(1250), 25);
-        assert_eq!(spawn_ticks_for_interval(49), 1);
-        assert_eq!(spawn_ticks_for_interval(50), 1);
-        assert_eq!(spawn_ticks_for_interval(51), 1);
-        assert_eq!(spawn_ticks_for_interval(100), 2);
-
-        let mut run = LocalRun {
-            mine_speed: 92.0,
-            spawn_interval_ms: 1250,
-            ..default()
-        };
-        tune_difficulty(&mut run);
-        assert_eq!((run.mine_speed, run.spawn_interval_ms), (92.0, 1232));
-
-        run.mine_speed = 120.0;
-        run.spawn_interval_ms = 465;
-        tune_difficulty(&mut run);
-        assert_eq!((run.mine_speed, run.spawn_interval_ms), (120.0, 460));
-
-        tune_difficulty(&mut run);
-        assert_eq!((run.mine_speed, run.spawn_interval_ms), (121.6, 460));
-
-        run.mine_speed = 209.0;
-        tune_difficulty(&mut run);
-        assert_eq!((run.mine_speed, run.spawn_interval_ms), (210.0, 460));
-    }
-
-    #[test]
-    fn golden_collision_matches_spacetimedb_server() {
-        assert_approx_eq(EXPLOSION_RADIUS, 86.4);
-        assert!(square_collision(
-            Vec2::ZERO,
-            10.0,
-            Vec2::new(20.0, 0.0),
-            10.0
-        ));
-        assert!(!square_collision(
-            Vec2::ZERO,
-            10.0,
-            Vec2::new(20.1, 0.0),
-            10.0
-        ));
-    }
+    1
 }

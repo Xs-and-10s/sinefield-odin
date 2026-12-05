@@ -19,13 +19,21 @@ constants (amplitude, frequency, lerp speed, `SHOW_CENTER`) are at the top of
 | `src/game/draw.odin`         | Rendering and the HUD (score, mute button, start and game-over text).   |
 | `src/game/pickups.odin`      | +5 bonuses and shields.                                                 |
 | `src/game/audio.odin`        | Procedural sound: explosion sample, ball tone, main-thread mixer.       |
+| `src/game/ghosts.odin`       | Daily Race: recording your path, replaying other players' ghosts.       |
+| `src/daily.odin`             | Daily Race glue: game requests to the network bridge and back.          |
+| `src/net/`                   | Odin bindings for the Rust bridge (`sf_*` C functions).                 |
+| `bridge/`                    | Rust static library: SpacetimeDB client SDK behind a small C interface. |
+| `server/spacetimedb/`        | SpacetimeDB module (Rust): Daily Race seed, runs, ghosts, leaderboard.  |
+| `reference/`                 | Mark's earlier Bevy game and tick-based server, kept for reference only. |
 | `src/game/drums.odin`        | The procedural taiko-feel drum track that builds with the difficulty.   |
 | `tools/audio_preview/`       | Renders a fast-forwarded run's audio to WAV, no device needed.          |
 | `tests/sim/`                 | Headless simulation tests: fairness and chain-reaction frequency.       |
+| `tests/net_e2e/`             | End-to-end Daily Race test against a real server (`scripts/test_net_local.sh`). |
 | `ios/project.yml`            | XcodeGen spec for the iOS app target.                                   |
 | `ios/main.c`                 | Three-line C `main` that calls into the Odin library.                   |
 | `scripts/run_desktop.sh`     | Build and run on macOS/Linux.                                           |
-| `scripts/build_ios_lib.sh`   | Build `libsinefield.a` for device or simulator. Xcode runs it.          |
+| `scripts/build_ios_lib.sh`   | Build `libsinefield.a` (and the bridge) for device or simulator. Xcode runs it. |
+| `scripts/build_bridge_ios.sh`| Build `libsinefield_bridge.a` for iOS with cargo.                       |
 | `scripts/fetch_sdl_ios.sh`   | Download `SDL3.xcframework` into `vendor/` (iOS, and macOS desktop).    |
 
 ## How it fits together
@@ -57,6 +65,8 @@ and each callback restores it first.
 | XcodeGen| any recent (`brew install xcodegen`)      | Guess |
 | iOS min | 17.4                                      | Odin's default iOS minimum (per research thread); lower is untested |
 | Mac     | Apple Silicon                             | Assumed: x86_64 simulators are excluded |
+| Rust    | 1.85+ (edition 2024); built here with 1.97 | For the Daily Race bridge. iOS targets: `rustup target add aarch64-apple-ios aarch64-apple-ios-sim` |
+| SpacetimeDB | 2.17.0 (CLI, `spacetimedb` and `spacetimedb-sdk` crates, pinned together) | Checked: module, bridge and e2e test run against a local 2.17.0 server |
 
 ## Desktop (fast iteration)
 
@@ -64,6 +74,11 @@ and each callback restores it first.
 scripts/fetch_sdl_ios.sh   # once, macOS: downloads SDL3.xcframework into vendor/
 scripts/run_desktop.sh     # debug build + run; Esc quits
 ```
+
+The script also builds the Rust bridge for the Daily Race, so it needs
+`cargo`. Without Rust, `SINEFIELD_NET=0 scripts/run_desktop.sh` leaves the
+network out and DAILY RACE just says OFFLINE. To play against a local server
+instead of Maincloud: `SINEFIELD_URI=http://localhost:3000 scripts/run_desktop.sh`.
 
 `vendor:sdl3` links with `-lSDL3`, so the linker has to be told where SDL3
 is. `run_desktop.sh` looks in this order and says which one it used:
@@ -139,6 +154,43 @@ silent outside a run, leave the shared random generator alone, duck, and stay
 at least 30 dB down in the tone's band. SDL3 has to be
 installed for it to link (no window opens).
 
+## Daily Race (SpacetimeDB)
+
+Everyone gets the same minefield each UTC day. You race the ghosts of up to
+five other players' best runs (the ones just ahead of your best), and your
+own best is saved with its ghost for others to race. Farthest distance wins;
+score is shown alongside. Names are generated ("Teal Comet"), never typed.
+
+How the pieces talk: the game sets `State.net_request`; `src/daily.odin`
+calls the bridge (`src/net`, the `sf_*` functions in `bridge/src/lib.rs`);
+the bridge runs the SpacetimeDB SDK on its own thread and queues events,
+which `daily.odin` drains each frame. Nothing calls back into Odin.
+
+The module (`server/spacetimedb`) has no scheduled reducers, so it uses no
+credit while nobody plays. A run costs two reducer calls (`start_daily`,
+`submit_run`). It checks that a run isn't faster than top speed allows since
+`start_daily`, and keeps 7 days of runs.
+
+**Test locally** (no Maincloud involved):
+
+```sh
+spacetime start                 # in another terminal
+scripts/test_net_local.sh       # publishes to the local server, plays two players
+```
+
+**Publish to Maincloud** (from your Mac, signed in with your new account):
+
+```sh
+spacetime login                                  # opens the browser; sign in with GitHub
+cd server && spacetime publish sinefield         # spacetime.json points at maincloud
+```
+
+Database names are global on Maincloud. If `sinefield` is taken, publish
+under another name and set `NET_DB` in `src/daily.odin` to match.
+
+After changing tables or reducers, regenerate the bridge's bindings:
+`spacetime generate --lang rust --out-dir bridge/src/module_bindings --module-path server/spacetimedb`.
+
 ## iOS
 
 Needs an Apple Silicon Mac, Xcode, and XcodeGen (`brew install xcodegen`).
@@ -183,6 +235,10 @@ your shell `PATH`. If the build says odin isn't found, create
 `ios/local.env` (git-ignored) containing `ODIN=/path/to/odin`.
 
 ## Verified so far
+
+- Daily Race: the module, the bridge and the Odin bindings ran end to end
+  against a local SpacetimeDB 2.17.0 server on Linux (two players, ghosts,
+  board, rejected runs). Not yet built for iOS or published to Maincloud.
 
 - 2026-12-05: builds and runs on an iPhone from Xcode.
 - The game logic compiles with `odin check src -vet -strict-style` and for

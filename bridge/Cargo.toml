@@ -1,32 +1,19 @@
 [package]
-name = "sinefield_bevy"
+name = "sinefield_bridge"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
+# The Odin game links this as a static library (libsinefield_bridge.a) and
+# calls the extern "C" functions in src/lib.rs.
+[lib]
+crate-type = ["staticlib", "rlib"]
+
 [dependencies]
-bevy = { version = "0.19.1", default-features = false, features = [
-  "default_app",
-  "std",
-  "bevy_winit",
-  "bevy_window",
-  "bevy_render",
-  "bevy_core_pipeline",
-  "bevy_sprite",
-  "bevy_sprite_render",
-  "bevy_text",
-  "bevy_camera",
-  "bevy_color",
-  "bevy_image",
-  "bevy_mesh",
-  "bevy_shader",
-  "bevy_material",
-  "default_font",
-  "multi_threaded",
-] }
+# Keep in step with spacetimedb in server/spacetimedb and the `spacetime` CLI.
+spacetimedb-sdk = "=2.17.0"
 
-[profile.dev]
-opt-level = 1
-
-[profile.dev.package."*"]
-opt-level = 3
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

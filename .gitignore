@@ -6,3 +6,6 @@
 xcuserdata/
 *.dSYM/
 /ios/local.env
+
+# Rust build output (bridge/, server/, reference/)
+target/

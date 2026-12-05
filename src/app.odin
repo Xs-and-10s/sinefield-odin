@@ -16,7 +16,9 @@ package sinefield
 
 import "base:runtime"
 import "core:c"
+import "core:fmt"
 import "core:log"
+import "core:strings"
 import sdl "vendor:sdl3"
 
 import "game"
@@ -33,7 +35,11 @@ App :: struct {
 	renderer:   ^sdl.Renderer,
 	last_ticks: u64,
 	paused:     bool,
+	audio:      game.Audio, // before `game`: after it, the name means the field
 	game:       game.State,
+	prefs_path: cstring, // settings file in the app's private folder
+	next_latency_check: u64, // ns
+	last_latency:       f64, // s
 }
 
 app_init :: proc "c" (appstate: ^rawptr, argc: c.int, argv: [^]cstring) -> sdl.AppResult {
@@ -54,7 +60,12 @@ app_init :: proc "c" (appstate: ^rawptr, argc: c.int, argv: [^]cstring) -> sdl.A
 		sdl.SetHint(sdl.HINT_MOUSE_TOUCH_EVENTS, "1")
 	}
 
-	if !sdl.Init({.VIDEO}) {
+	// Respect the ringer switch and mix with the player's music.
+	sdl.SetHint(sdl.HINT_AUDIO_CATEGORY, "ambient")
+	// Small device buffers so explosions land with the picture.
+	sdl.SetHint(sdl.HINT_AUDIO_DEVICE_SAMPLE_FRAMES, game.AUDIO_DEVICE_FRAMES)
+
+	if !sdl.Init({.VIDEO, .AUDIO}) {
 		log.errorf("SDL_Init failed: %s", sdl.GetError())
 		return .FAILURE
 	}
@@ -80,6 +91,11 @@ app_init :: proc "c" (appstate: ^rawptr, argc: c.int, argv: [^]cstring) -> sdl.A
 	}
 	sdl.SetRenderVSync(app.renderer, 1)
 
+	if !game.audio_init(&app.audio) {
+		log.warnf("no audio: %s", sdl.GetError()) // play on in silence
+	}
+	load_settings(app)
+
 	app.last_ticks = sdl.GetTicksNS()
 	log.info("Sinefield started")
 	return .CONTINUE
@@ -98,6 +114,9 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 
 	game.update(&app.game, dt)
 	game.draw(&app.game, app.renderer)
+	update_audio_latency(app, now)
+	game.audio_pump(&app.audio, &app.game)
+	if app.game.settings_dirty do save_settings(app)
 	free_all(context.temp_allocator) // HUD text is formatted into temp memory
 	return .CONTINUE
 }
@@ -135,10 +154,12 @@ app_event :: proc "c" (appstate: rawptr, event: ^sdl.Event) -> sdl.AppResult {
 	case .WILL_ENTER_BACKGROUND:
 		app.paused = true
 		game.clear_touches(&app.game)
+		game.audio_pause(&app.audio, true)
 		log.info("background")
 	case .DID_ENTER_FOREGROUND:
 		app.paused = false
 		app.last_ticks = sdl.GetTicksNS()
+		game.audio_pause(&app.audio, false)
 		log.info("foreground")
 	case .LOW_MEMORY:
 		log.warn("low memory")
@@ -151,9 +172,50 @@ app_quit :: proc "c" (appstate: rawptr, result: sdl.AppResult) {
 	if app == nil do return
 	context = app.ctx
 
+	game.audio_quit(&app.audio)
 	if app.renderer != nil do sdl.DestroyRenderer(app.renderer)
 	if app.window != nil do sdl.DestroyWindow(app.window)
 	log.infof("Sinefield quit: %v", result)
 	free(app)
 	// SDL calls SDL_Quit after this returns.
+}
+
+// Settings live in a tiny binary file: best score, then muted.
+Saved_Settings :: struct #packed {
+	version: u8,
+	muted:   u8,
+	best:    i32le,
+}
+SETTINGS_VERSION :: 1
+
+load_settings :: proc(app: ^App) {
+	dir := sdl.GetPrefPath("xsand10s", "sinefield")
+	if dir == nil {
+		log.warnf("no prefs folder: %s", sdl.GetError())
+		return
+	}
+	defer sdl.free(dir)
+	app.prefs_path = strings.clone_to_cstring(fmt.tprintf("%ssettings.bin", cstring(dir)))
+
+	size: uint
+	data := sdl.LoadFile(app.prefs_path, &size)
+	if data == nil do return // first launch
+	defer sdl.free(data)
+	if size != size_of(Saved_Settings) do return
+	saved := (^Saved_Settings)(data)^
+	if saved.version != SETTINGS_VERSION do return
+	app.game.settings = {best = int(saved.best), muted = saved.muted != 0}
+}
+
+save_settings :: proc(app: ^App) {
+	app.game.settings_dirty = false
+	if app.prefs_path == nil do return
+	saved := Saved_Settings{
+		version = SETTINGS_VERSION,
+		muted   = app.game.settings.muted ? 1 : 0,
+		best    = i32le(app.game.settings.best),
+	}
+	if !sdl.SaveFile(app.prefs_path, &saved, size_of(saved)) {
+		log.warnf("couldn't save settings: %s", sdl.GetError())
+	}
 }

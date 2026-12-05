@@ -28,17 +28,16 @@ BLAST_R_EARLY :: 0.14
 BLAST_R_LATE  :: 0.34
 BLAST_GROW    :: 0.20 // seconds for the shockwave to reach full radius
 BLAST_LIFE    :: 0.55 // seconds the ring and core stay visible
-CHAIN_DELAY   :: 0.05 // a beat between links so a chain reads as a ripple
 CHAIN_BONUS   :: 1    // points per chained mine; 0 turns the bonus off
 
-HITSTOP       :: 0.085 // seconds frozen on impact
+HITSTOP       :: 0.10  // seconds frozen after the blast appears (on top of the audio_sync freeze before it)
 SLOWMO_TIME   :: 0.45  // seconds to recover from slow-mo after the freeze
 SLOWMO_SCALE  :: 0.25  // time speed at the start of slow-mo
 SHAKE_PX      :: 0.035 // max shake offset, as a fraction of screen height
 TRAUMA_DECAY  :: 1.6   // trauma lost per second
 FLASH_DECAY   :: 5.0   // flash lost per second
 
-RESTART_DELAY :: 1.0 // seconds after death before a tap restarts (your finger is probably still down)
+RESTART_DELAY :: 1.3 // seconds after death before a tap restarts (your finger is probably still down)
 
 Explosion :: struct {
 	x, y:   f32, // x in screen widths, y in screen heights
@@ -64,6 +63,8 @@ Fx :: struct {
 	trauma:    f32,
 	flash:     f32,
 	hitstop:   f32,
+	impact_pending: bool, // contact made; the blast waits for its sound
+	impact_mine:    int,
 	slowmo:    f32, // 1 right after the freeze, falls to 0
 	score_pop: f32, // 1 when a point is scored, falls to 0; makes the score bump
 }
@@ -90,8 +91,10 @@ add_trauma :: proc(s: ^State, amount: f32) {
 	s.trauma = min(s.trauma + amount, 1)
 }
 
-// Things that decay in real time, even during hit-stop.
+// Things that run in real time, even during hit-stop.
 fx_update_realtime :: proc(s: ^State, dt: f32) {
+	burn_fuses(s, dt)
+	if s.impact_pending && s.hitstop <= HITSTOP do ball_explode(s)
 	s.trauma = max(s.trauma - TRAUMA_DECAY * dt, 0)
 	s.flash = max(s.flash - FLASH_DECAY * dt, 0)
 	s.score_pop = max(s.score_pop - 4 * dt, 0)
@@ -100,7 +103,20 @@ fx_update_realtime :: proc(s: ^State, dt: f32) {
 	}
 }
 
+// Contact. Sound travels slower than light here: audio is heard audio_sync
+// after it's queued. So start the boom now, freeze on the moment of contact
+// while it's on its way, and set off the visuals (ball_explode) as it arrives.
+// The freeze before the blast doubles as anticipation.
 ball_hit :: proc(s: ^State, mine_index: int) {
+	play_sfx(s, .Boom, 1.0, 0.85) // the ball's own blast: louder and deeper
+	s.hitstop = audio_sync + HITSTOP
+	s.impact_pending = true
+	s.impact_mine = mine_index
+	s.mines[mine_index].lit = true // don't let it count as passed while frozen
+}
+
+ball_explode :: proc(s: ^State) {
+	s.impact_pending = false
 	bx, by := f32(BALL_X), ball_y(s)
 
 	s.phase = .Dead
@@ -118,17 +134,34 @@ ball_hit :: proc(s: ^State, mine_index: int) {
 		emit(s, bx, by, math.cos(a) * v, math.sin(a) * v, rand.float32_range(0.5, 1.1),
 			ball_half_h(s) * rand.float32_range(0.35, 0.7), true)
 	}
-	detonate(s, mine_index, 0)
+	m := &s.mines[s.impact_mine]
+	m.alive = false
+	start_explosion(s, m.x, m.y, 0, false)
 
-	s.prev_best = s.best
-	s.best = max(s.best, s.score)
+	s.prev_best = s.settings.best
+	record_best(s)
 }
 
-detonate :: proc(s: ^State, i: int, delay: f32) {
+// Light a mine's fuse: its sound starts now and it blows when the sound is
+// heard, audio_sync later.
+detonate :: proc(s: ^State, i: int) {
 	m := &s.mines[i]
-	if !m.alive do return
-	m.alive = false
-	start_explosion(s, m.x, m.y, -delay, false)
+	if !m.alive || m.lit do return
+	m.lit = true
+	m.fuse = audio_sync
+	play_sfx(s, .Boom, 0.6, rand.float32_range(0.95, 1.3))
+}
+
+// Fuses burn in real time, like the audio they're waiting for.
+burn_fuses :: proc(s: ^State, dt: f32) {
+	for &m in s.mines {
+		if !m.alive || !m.lit || m.fuse <= 0 do continue
+		m.fuse -= dt
+		if m.fuse <= 0 {
+			m.alive = false
+			start_explosion(s, m.x, m.y, 0, false)
+		}
+	}
 }
 
 start_explosion :: proc(s: ^State, x, y, age: f32, big: bool) {
@@ -181,15 +214,15 @@ fx_update :: proc(s: ^State, wdt: f32) {
 		if e.age < BLAST_GROW {
 			r := e.radius * ease_out(e.age / BLAST_GROW) + mine_r_h(s)
 			for &m, i in s.mines {
-				if !m.alive do continue
+				if !m.alive || m.lit do continue
 				dx := (m.x - e.x) * s.aspect
 				dy := m.y - e.y
 				if dx * dx + dy * dy < r * r {
-					detonate(s, i, CHAIN_DELAY)
+					detonate(s, i)
 					if s.phase == .Dead {
 						s.chain += CHAIN_BONUS
 						s.score_pop = 1
-						s.best = max(s.best, s.score + s.chain)
+						record_best(s)
 					}
 				}
 			}
@@ -211,4 +244,12 @@ fx_update :: proc(s: ^State, wdt: f32) {
 ease_out :: proc(x: f32) -> f32 {
 	t := clamp(x, 0, 1)
 	return 1 - (1 - t) * (1 - t) * (1 - t)
+}
+
+record_best :: proc(s: ^State) {
+	total := s.score + s.chain
+	if total > s.settings.best {
+		s.settings.best = total
+		s.settings_dirty = true
+	}
 }

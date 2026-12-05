@@ -83,7 +83,7 @@ draw :: proc(s: ^State, r: ^sdl.Renderer) {
 
 	// Center line.
 	when SHOW_CENTER {
-		if s.phase == .Playing {
+		if s.phase != .Dead {
 			cy := s.center * fh + oy
 			sdl.SetRenderDrawColorFloat(r, 0.9, 0.15, 0.15, 1)
 			sdl.RenderLine(r, 0, cy, fw, cy)
@@ -94,7 +94,7 @@ draw :: proc(s: ^State, r: ^sdl.Renderer) {
 
 	// Shadows, oldest (smallest, faintest) first so newer ones draw on top.
 	// After a hit they fade out with the world.
-	trail_alpha: f32 = s.phase == .Playing ? 1 : max(1 - s.dead_time * 2, 0)
+	trail_alpha: f32 = s.phase != .Dead ? 1 : max(1 - s.dead_time * 2, 0)
 	for i := s.trail_len - 1; i >= 0 && trail_alpha > 0; i -= 1 {
 		idx := (s.trail_head - 1 - i + SHADOW_COUNT) % SHADOW_COUNT
 		sample := s.trail[idx]
@@ -109,10 +109,21 @@ draw :: proc(s: ^State, r: ^sdl.Renderer) {
 	draw_mines(s, r, fw, fh, ox, oy)
 	draw_explosions(s, r, fw, fh, ox, oy)
 
-	// The sineball.
-	if s.phase == .Playing {
+	// The sineball, glowing briefly at each peak and trough so you can read
+	// the wave even when your steering cancels it out.
+	if s.phase != .Dead {
+		bx, by := BALL_X * fw + ox, ball_y(s) * fh + oy
+		if g := turn_glow(s); g > 0.01 {
+			sdl.SetRenderDrawBlendMode(r, sdl.BLENDMODE_ADD)
+			for layer in 1 ..= 3 {
+				grow := 1 + f32(layer) * 0.7 * (0.5 + 0.5 * g)
+				sdl.SetRenderDrawColorFloat(r, 0.55, 0.85, 1, g * 0.22)
+				square(r, bx, by, half * grow)
+			}
+			sdl.SetRenderDrawBlendMode(r, sdl.BLENDMODE_BLEND)
+		}
 		sdl.SetRenderDrawColorFloat(r, 1, 1, 1, 1)
-		square(r, BALL_X * fw + ox, ball_y(s) * fh + oy, half)
+		square(r, bx, by, half)
 	}
 
 	// Flash.
@@ -125,23 +136,23 @@ draw :: proc(s: ^State, r: ^sdl.Renderer) {
 	sdl.RenderPresent(r)
 }
 
+// 0 most of the time, then a quick rise to 1 and fall back: every mine
+// flashes red together.
+mine_pulse :: proc(s: ^State) -> f32 {
+	u := f32(math.mod(s.fx_time, PULSE_PERIOD) / PULSE_PERIOD)
+	start := 1 - f32(PULSE_WIDTH)
+	if u < start do return 0
+	k := (u - start) / PULSE_WIDTH
+	return math.sin(k * math.PI)
+}
+
 draw_mines :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, ox, oy: f32) {
-	rad := mine_r_h(s) * fh
-	t := f32(s.fx_time)
+	half := mine_r_h(s) * fh
+	p := mine_pulse(s)
+	sdl.SetRenderDrawColorFloat(r, 1, 1 - 0.88 * p, 1 - 0.88 * p, 1)
 	for m in s.mines {
 		if !m.alive do continue
-		x, y := m.x * fw + ox, m.y * fh + oy
-		// Four stubby spikes, then the body, then a blinking core.
-		sdl.SetRenderDrawColorFloat(r, 0.55, 0.1, 0.12, 1)
-		spike := rad * 0.28
-		square(r, x - rad, y, spike)
-		square(r, x + rad, y, spike)
-		square(r, x, y - rad, spike)
-		square(r, x, y + rad, spike)
-		fill_circle(r, x, y, rad, {0.55, 0.1, 0.12, 1})
-		fill_circle(r, x, y, rad * 0.78, {0.82, 0.2, 0.16, 1})
-		pulse := 0.5 + 0.5 * math.sin(t * 6 + m.blink)
-		fill_circle(r, x, y, rad * 0.3, {1, 0.55 + 0.4 * pulse, 0.3 + 0.5 * pulse, 1})
+		square(r, m.x * fw + ox, m.y * fh + oy, half)
 	}
 }
 
@@ -223,54 +234,149 @@ font_scale :: proc(fh, height_frac: f32) -> f32 {
 	return max(math.round(fh * height_frac / sdl.DEBUG_TEXT_FONT_CHARACTER_SIZE), 1)
 }
 
+RED      :: [3]f32{1, 0.22, 0.2}
+SKY_BLUE :: [3]f32{0.45, 0.8, 1}
+WHITE    :: [3]f32{1, 1, 1}
+
+centered :: proc(r: ^sdl.Renderer, cx, y, want_scale: f32, str: string, col: [3]f32, alpha: f32 = 1) {
+	scale := fit(str, want_scale, cx * 2)
+	text(r, cx - text_width(str, scale) / 2, y, scale, str, col, alpha)
+}
+
+// The biggest whole-pixel scale, up to `scale`, at which str fits in 88% of
+// the screen width.
+fit :: proc(str: string, scale, fw: f32) -> f32 {
+	most := math.floor(fw * 0.88 / text_width(str, 1))
+	return max(min(scale, most), 1)
+}
+
 draw_hud :: proc(s: ^State, r: ^sdl.Renderer, fw, fh: f32) {
-	sx, sy, _, _ := safe_area(r, fw, fh)
+	sx, sy, sw, _ := safe_area(r, fw, fh)
 	margin := HUD_MARGIN * min(fw, fh)
-
-	// Score, top-left: the right thumb steers, so the left side stays visible.
-	// It bumps up for a moment on every point.
 	base := font_scale(fh, HUD_TEXT_HEIGHT)
-	scale := math.round(base * (1 + 0.3 * s.score_pop))
-	label := fmt.tprintf("%d", s.score + s.chain)
-	text(r, sx + margin, sy + margin, scale, label, {1, 1, 1})
+	line := f32(sdl.DEBUG_TEXT_FONT_CHARACTER_SIZE)
 
-	if s.phase != .Dead do return
+	// Mute toggle, top-right: the same height as the score.
+	icon := base * line * 1.4
+	ix, iy := sx + sw - margin - icon, sy + margin - icon * 0.2
+	draw_speaker(r, ix, iy, icon, s.settings.muted)
+	pad := icon * 0.5 // a generous hit area; fingertips are big
+	s.mute_button = {(ix - pad) / fw, (iy - pad) / fh, (ix + icon + pad) / fw, (iy + icon + pad) / fh}
 
-	// Game over card, centered, fading in once the blast has had its moment.
-	appear := clamp((s.dead_time - 0.5) / 0.3, 0, 1)
+	big := font_scale(fh, 0.05)
+	mid := font_scale(fh, 0.028)
+	small := font_scale(fh, 0.02)
+	cx := fw / 2
+
+	switch s.phase {
+	case .Ready:
+		if s.settings.best > 0 {
+			text(r, sx + margin, sy + margin, small, fmt.tprintf("BEST %d", s.settings.best), SKY_BLUE)
+		}
+		blink := 0.6 + 0.4 * math.sin(f32(s.fx_time) * 4)
+		centered(r, cx, fh * 0.68, mid, "TAP TO START", WHITE, blink)
+		centered(r, cx, fh * 0.68 + mid * line * 1.8, small, "DRAG TO STEER", SKY_BLUE, 0.8)
+
+	case .Playing:
+		// Score, top-left: the right thumb steers, so the left side stays
+		// visible. It bumps up for a moment on every point.
+		scale := math.round(base * (1 + 0.3 * s.score_pop))
+		text(r, sx + margin, sy + margin, scale, fmt.tprintf("%d", s.score), WHITE)
+
+	case .Dead:
+		text(r, sx + margin, sy + margin, base, fmt.tprintf("%d", s.score + s.chain), WHITE)
+		draw_game_over(s, r, fw, fh, cx, big, mid, small, line)
+	}
+}
+
+// BOOM slams in on impact, shaking with the screen. Then it gives way to the
+// GAME OVER card.
+draw_game_over :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, cx, big, mid, small, line: f32) {
+	t := s.dead_time
+	BOOM_IN   :: 0.12
+	SWAP_AT   :: 0.9 // BOOM starts fading, the card starts appearing
+	SWAP_TIME :: 0.3
+
+	title_y := fh * 0.34
+	if t < SWAP_AT + SWAP_TIME {
+		punch := 1 + 0.8 * (1 - ease_out(t / BOOM_IN)) // starts big, slams down
+		alpha := 1 - clamp((t - SWAP_AT) / SWAP_TIME, 0, 1)
+		scale := math.round(fit("BOOM", big * 1.6, fw) * punch)
+		ox, oy := shake_offset(s, fh)
+		// Centered on the line where GAME OVER will appear, so one replaces the other.
+		y := title_y + fit("GAME OVER", big, fw) * line / 2 - scale * line / 2 + oy
+		text(r, cx - text_width("BOOM", scale) / 2 + ox, y, scale, "BOOM", RED, alpha)
+	}
+
+	appear := clamp((t - SWAP_AT) / SWAP_TIME, 0, 1)
 	if appear <= 0 do return
 
 	sdl.SetRenderDrawColorFloat(r, 0.02, 0.02, 0.06, 0.55 * appear)
 	sdl.RenderFillRect(r, nil)
 
-	big := font_scale(fh, 0.05)
-	mid := font_scale(fh, 0.028)
-	small := font_scale(fh, 0.02)
-	line := f32(sdl.DEBUG_TEXT_FONT_CHARACTER_SIZE)
-
-	cx := fw / 2
-	y := fh * 0.36
-	centered :: proc(r: ^sdl.Renderer, cx, y, scale: f32, str: string, col: [3]f32, alpha: f32) {
-		text(r, cx - text_width(str, scale) / 2, y, scale, str, col, alpha)
-	}
-
-	centered(r, cx, y, big, "BOOM", {1, 0.55, 0.25}, appear)
-	y += big * line * 1.8
-
-	centered(r, cx, y, mid, fmt.tprintf("SCORE %d", s.score + s.chain), {1, 1, 1}, appear)
+	y := title_y
+	centered(r, cx, y, big, "GAME OVER", RED, appear)
+	y += fit("GAME OVER", big, fw) * line * 1.8
+	centered(r, cx, y, mid, fmt.tprintf("SCORE %d", s.score + s.chain), WHITE, appear)
 	y += mid * line * 1.6
 	if s.chain > 0 {
-		centered(r, cx, y, small, fmt.tprintf("%d PASSED  +%d CHAIN", s.score, s.chain), {1, 0.8, 0.4}, appear)
+		centered(r, cx, y, small, fmt.tprintf("%d PASSED  +%d CHAIN", s.score, s.chain), SKY_BLUE, appear)
 		y += small * line * 1.8
 	}
-	if s.prev_best > 0 && s.best > s.prev_best {
-		centered(r, cx, y, small, "NEW BEST", {1, 0.9, 0.3}, appear)
+	if s.prev_best > 0 && s.settings.best > s.prev_best {
+		centered(r, cx, y, small, "NEW BEST", SKY_BLUE, appear)
 	} else {
-		centered(r, cx, y, small, fmt.tprintf("BEST %d", s.best), {0.7, 0.75, 0.9}, appear)
+		centered(r, cx, y, small, fmt.tprintf("BEST %d", s.settings.best), SKY_BLUE, appear * 0.8)
 	}
 
-	if s.dead_time >= RESTART_DELAY {
+	if t >= RESTART_DELAY {
 		blink := 0.55 + 0.45 * math.sin(f32(s.fx_time) * 5)
-		centered(r, cx, fh * 0.64, mid, "TAP TO RETRY", {1, 1, 1}, blink * appear)
+		centered(r, cx, fh * 0.64, mid, "TAP TO RETRY", WHITE, blink * appear)
+	}
+}
+
+quad :: proc(r: ^sdl.Renderer, p0, p1, p2, p3: [2]f32, col: sdl.FColor) {
+	v := [6]sdl.Vertex{
+		{position = sdl.FPoint(p0), color = col}, {position = sdl.FPoint(p1), color = col}, {position = sdl.FPoint(p2), color = col},
+		{position = sdl.FPoint(p0), color = col}, {position = sdl.FPoint(p2), color = col}, {position = sdl.FPoint(p3), color = col},
+	}
+	sdl.RenderGeometry(r, nil, &v[0], len(v), nil, 0)
+}
+
+thick_line :: proc(r: ^sdl.Renderer, a, b: [2]f32, width: f32, col: sdl.FColor) {
+	d := b - a
+	n := [2]f32{-d.y, d.x} * (width / 2 / max(math.sqrt(d.x * d.x + d.y * d.y), 0.001))
+	quad(r, a + n, b + n, b - n, a - n, col)
+}
+
+arc :: proc(r: ^sdl.Renderer, c: [2]f32, radius, width, from, to: f32, col: sdl.FColor) {
+	SEG :: 10
+	for i in 0 ..< SEG {
+		a0 := math.lerp(from, to, f32(i) / SEG)
+		a1 := math.lerp(from, to, f32(i + 1) / SEG)
+		ri, ro := radius - width / 2, radius + width / 2
+		quad(r,
+			c + {math.cos(a0), math.sin(a0)} * ri, c + {math.cos(a0), math.sin(a0)} * ro,
+			c + {math.cos(a1), math.sin(a1)} * ro, c + {math.cos(a1), math.sin(a1)} * ri, col)
+	}
+}
+
+// A blocky speaker in a size x size box: sound waves when on, an X when muted.
+draw_speaker :: proc(r: ^sdl.Renderer, x, y, size: f32, muted: bool) {
+	col := sdl.FColor{1, 1, 1, 0.85}
+	cy := y + size / 2
+	sdl.SetRenderDrawColorFloat(r, col.r, col.g, col.b, col.a)
+	body := sdl.FRect{x + size * 0.08, cy - size * 0.16, size * 0.2, size * 0.32}
+	sdl.RenderFillRect(r, &body)
+	quad(r, {x + size * 0.28, cy - size * 0.16}, {x + size * 0.5, cy - size * 0.38},
+		{x + size * 0.5, cy + size * 0.38}, {x + size * 0.28, cy + size * 0.16}, col)
+	w := size * 0.08
+	if muted {
+		thick_line(r, {x + size * 0.62, cy - size * 0.18}, {x + size * 0.94, cy + size * 0.18}, w, col)
+		thick_line(r, {x + size * 0.62, cy + size * 0.18}, {x + size * 0.94, cy - size * 0.18}, w, col)
+	} else {
+		c := [2]f32{x + size * 0.48, cy}
+		arc(r, c, size * 0.22, w, -0.8, 0.8, col)
+		arc(r, c, size * 0.4, w, -0.8, 0.8, col)
 	}
 }

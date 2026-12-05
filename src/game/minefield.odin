@@ -25,19 +25,27 @@ import "core:math/rand"
 
 MAX_MINES :: 64
 
-// Mine look and feel.
-MINE_R       :: 0.030 // radius, as a fraction of the shorter screen side
-HIT_FORGIVE  :: 0.80  // collision radius relative to the drawn radius; near-misses feel good
+// Mine look and feel. Mines are squares, like the ball.
+MINE_R        :: 0.020 // half the side, as a fraction of the shorter screen side
+HIT_FORGIVE   :: 0.80  // collision size relative to the drawn size; near-misses feel good
+PULSE_PERIOD  :: 1.1   // seconds between red pulses; every mine pulses together
+PULSE_WIDTH   :: 0.16  // fraction of the period spent going red and back
 
 // Difficulty. Gaps are the distance between spawns, in screen widths.
 SPEED_START :: 0.35 // the scroll speed the movement was tuned at
 SPEED_MAX   :: 0.70
-GAP_START   :: 0.42 // about 1.2 s between mines at the start
-GAP_MIN     :: 0.13
+GAP_START   :: 0.26 // about 0.75 s between mines at the start
+GAP_MIN     :: 0.12
 GAP_JITTER  :: 0.20 // each gap varies by up to ±20%
-DENSITY_RAMP_SECONDS :: 70.0 // stage 1: GAP_START → GAP_MIN
+DENSITY_RAMP_SECONDS :: 60.0 // stage 1: GAP_START → GAP_MIN
 SPEED_RAMP_SECONDS   :: 80.0 // stage 2: SPEED_START → SPEED_MAX
-FIRST_MINE_DISTANCE  :: 0.5  // a moment to breathe before the first mine
+FIRST_MINE_DISTANCE  :: 0.3  // a moment to breathe before the first mine
+
+// Standing still must not be safe: some mines are aimed at where the ball is
+// now. They still respect the lane, so a player who moves always has a way.
+AIM_START :: 0.6  // chance a mine is aimed, at the start
+AIM_END   :: 0.75 // ... and once density is maxed
+AIM_SPREAD :: 0.6 // aimed mines land within this fraction of the swing of the center line
 
 // The guaranteed path.
 LANE_VSPEED :: 0.55 // fastest the lane moves, screen heights per second
@@ -50,7 +58,8 @@ Mine :: struct {
 	x, y:   f32, // x in screen widths, y in screen heights
 	alive:  bool,
 	scored: bool,
-	blink:  f32, // phase offset so mines don't blink in sync
+	lit:    bool, // fuse burning: it blows when its sound arrives
+	fuse:   f32,  // seconds left
 	lane:   f32, // the guaranteed path's height when this mine spawned (for tests and debugging)
 }
 
@@ -59,6 +68,7 @@ Minefield :: struct {
 	next_spawn: f32, // the distance at which the next mine appears
 	lane:       f32, // height of the guaranteed path at the spawn edge
 	intensity:  f32, // 0..1 across both ramps; scales blast radius
+	density:    f32, // 0..1 progress through the density ramp
 }
 
 minefield_init :: proc(s: ^State) {
@@ -78,6 +88,7 @@ difficulty_update :: proc(s: ^State) -> (gap: f32) {
 	v := smoothstep((s.run_time - DENSITY_RAMP_SECONDS) / SPEED_RAMP_SECONDS)
 	s.speed = math.lerp(f32(SPEED_START), f32(SPEED_MAX), v)
 	s.intensity = (d + v) / 2
+	s.density = d
 	return math.lerp(f32(GAP_START), f32(GAP_MIN), d)
 }
 
@@ -113,11 +124,8 @@ minefield_update :: proc(s: ^State, wdt: f32) {
 			s.score += 1
 			s.score_pop = 1
 		}
-		// Circle against the ball's square: nearest point on the square.
-		nx := clamp(mx, bx - bh, bx + bh)
-		ny := clamp(m.y, by - bh, by + bh)
-		dx, dy := mx - nx, m.y - ny
-		if dx * dx + dy * dy < hit_r * hit_r {
+		// Square against square.
+		if !m.lit && abs(mx - bx) < bh + hit_r && abs(m.y - by) < bh + hit_r {
 			ball_hit(s, i)
 			return
 		}
@@ -153,13 +161,19 @@ spawn_mine :: proc(s: ^State, gap: f32) {
 	u := rand.float32() * total
 	y := u < below ? r + u : keep_hi + (u - below)
 
+	// Or aim it at the ball, if that doesn't block the lane.
+	if rand.float32() < math.lerp(f32(AIM_START), f32(AIM_END), s.density) {
+		aim := s.center + rand.float32_range(-AIM_SPREAD, AIM_SPREAD) * AMPLITUDE
+		aim = clamp(aim, r, 1 - r)
+		if aim < keep_lo || aim > keep_hi do y = aim
+	}
+
 	for &m in s.mines {
 		if m.alive do continue
 		m = {
 			x     = 1 + r / s.aspect, // just off the right edge
 			y     = y,
 			alive = true,
-			blink = rand.float32() * math.TAU,
 			lane  = s.lane,
 		}
 		return

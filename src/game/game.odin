@@ -14,6 +14,7 @@ Files in this package:
 	game.odin       state, input, the per-frame update
 	minefield.odin  difficulty ramp, fair mine spawning, scoring, collisions
 	fx.odin         explosions, chain reactions, particles, shake, hit-stop
+	audio.odin      procedural sound: explosion, ball tone, mixing
 	draw.odin       rendering and the HUD
 
 Positions are normalized: x in screen widths and y in screen heights (0..1,
@@ -37,15 +38,22 @@ SHADOW_COUNT    :: 14    // shadow copies behind the ball
 SHADOW_INTERVAL :: 0.07  // seconds between shadows
 SHADOW_SHRINK   :: 0.88  // each shadow's size relative to the one before it
 SHADOW_FADE     :: 0.80  // each shadow's opacity relative to the one before it
-SHOW_CENTER     :: true  // the red center line; turn off once movement feels right
+SHOW_CENTER     :: false // the red center line (a tuning aid); true to show it
+GLOW_SHARPNESS  :: 12.0  // higher = the peak/trough glow is a shorter blip
 
 // A finger on screen, normalized to 0..1.
 Touch :: struct {
-	id:     u64,
-	pos:    [2]f32,
-	active: bool,
-	order:  u64, // when it went down; the newest finger steers
+	id:      u64,
+	pos:     [2]f32,
+	down:    [2]f32, // where it landed
+	active:  bool,
+	passive: bool, // a tap that started or restarted the game: doesn't steer until it drags
+	ui:      bool, // landed on a button: never steers
+	order:   u64,  // when it went down; the newest finger steers
 }
+
+// How far a start/retry tap must drag before it steers, in screen heights.
+PASSIVE_SLOP :: 0.03
 
 Trail_Sample :: struct {
 	distance: f32, // how far the world had scrolled when this was recorded
@@ -53,8 +61,15 @@ Trail_Sample :: struct {
 }
 
 Phase :: enum {
+	Ready,   // the ball bobs, "tap to start"; no mines yet
 	Playing,
-	Dead, // the explosion plays out, then "tap to retry"
+	Dead,    // BOOM, then the game-over card and "tap to retry"
+}
+
+// Kept across runs and saved to disk by the app.
+Settings :: struct {
+	best:  int,
+	muted: bool,
 }
 
 State :: struct {
@@ -63,6 +78,10 @@ State :: struct {
 	touches:    [MAX_TOUCHES]Touch,
 	next_order: u64,
 	aspect:     f32, // width / height, refreshed every draw
+
+	settings:       Settings,
+	settings_dirty: bool, // the app saves and clears this
+	mute_button:    [4]f32, // x0, y0, x1, y1 in 0..1, set by draw
 
 	center:        f32, // current center line height, 0..1
 	center_target: f32, // where it is heading
@@ -80,21 +99,38 @@ State :: struct {
 	speed:     f32, // scroll speed, screen widths per second
 	score:     int, // mines passed
 	chain:     int, // mines destroyed by chain reaction after the hit
-	best:      int,
 	prev_best: int, // best before this run, to spot a new record
+
+	sfx:       [16]Sfx, // sounds requested this frame; the audio mixer drains them
+	sfx_count: int,
 
 	using field: Minefield,
 	using fx:    Fx,
 }
 
+on_mute_button :: proc(s: ^State, x, y: f32) -> bool {
+	b := s.mute_button
+	return b[2] > b[0] && x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]
+}
+
 touch_down :: proc(s: ^State, id: u64, x, y: f32) {
-	if s.phase == .Dead && s.dead_time >= RESTART_DELAY {
+	ui, passive := false, false
+	if on_mute_button(s, x, y) {
+		s.settings.muted = !s.settings.muted
+		s.settings_dirty = true
+		ui = true
+	} else if s.phase == .Ready {
+		start_run(s)
+		passive = true
+	} else if s.phase == .Dead && s.dead_time >= RESTART_DELAY {
 		restart(s)
+		start_run(s)
+		passive = true
 	}
 	for &t in s.touches {
 		if !t.active {
 			s.next_order += 1
-			t = {id = id, pos = {x, y}, active = true, order = s.next_order}
+			t = {id = id, pos = {x, y}, down = {x, y}, active = true, passive = passive, ui = ui, order = s.next_order}
 			return
 		}
 	}
@@ -104,6 +140,10 @@ touch_move :: proc(s: ^State, id: u64, x, y: f32) {
 	for &t in s.touches {
 		if t.active && t.id == id {
 			t.pos = {x, y}
+			if t.passive {
+				d := (t.pos - t.down) * {s.aspect, 1}
+				if d.x * d.x + d.y * d.y > PASSIVE_SLOP * PASSIVE_SLOP do t.passive = false
+			}
 			return
 		}
 	}
@@ -124,11 +164,11 @@ clear_touches :: proc(s: ^State) {
 	for &t in s.touches do t.active = false
 }
 
-// The newest finger that is still down, if any.
+// The newest finger that is down and steering, if any.
 steering_touch :: proc(s: ^State) -> (pos: [2]f32, ok: bool) {
 	best: u64
 	for t in s.touches {
-		if t.active && t.order > best {
+		if t.active && !t.passive && !t.ui && t.order > best {
 			best = t.order
 			pos = t.pos
 			ok = true
@@ -141,8 +181,17 @@ steering_touch :: proc(s: ^State) -> (pos: [2]f32, ok: bool) {
 center_min :: proc() -> f32 { return AMPLITUDE + 2 * BALL_HALF }
 center_max :: proc() -> f32 { return 1 - AMPLITUDE - 2 * BALL_HALF }
 
+wave :: proc(s: ^State) -> f32 {
+	return math.sin(f32(s.time) * FREQUENCY_HZ * math.TAU)
+}
+
 ball_y :: proc(s: ^State) -> f32 {
-	return s.center + AMPLITUDE * math.sin(f32(s.time) * FREQUENCY_HZ * math.TAU)
+	return s.center + AMPLITUDE * wave(s)
+}
+
+// 0 mid-swing, 1 right at a peak or trough: when the ball is about to turn.
+turn_glow :: proc(s: ^State) -> f32 {
+	return math.pow(abs(wave(s)), GLOW_SHARPNESS)
 }
 
 // The shorter screen side, in height units. Sprite sizes scale with it so the
@@ -151,24 +200,40 @@ shorter :: proc(s: ^State) -> f32 { return min(s.aspect, 1) }
 
 ball_half_h :: proc(s: ^State) -> f32 { return BALL_HALF * shorter(s) }
 
-// Start a fresh run, keeping fingers, the best score, and the screen shape.
+// Reset for a new run, keeping fingers, settings, and the screen shape.
 restart :: proc(s: ^State) {
-	keep_touches, keep_order := s.touches, s.next_order
-	keep_best, keep_aspect := s.best, s.aspect
-	keep_fx_time := s.fx_time
+	keep := s^
 	s^ = {}
-	s.touches, s.next_order = keep_touches, keep_order
-	s.best, s.aspect = keep_best, keep_aspect
-	s.fx_time = keep_fx_time
+	s.touches, s.next_order = keep.touches, keep.next_order
+	s.settings, s.settings_dirty = keep.settings, keep.settings_dirty
+	s.aspect, s.mute_button = keep.aspect, keep.mute_button
+	s.fx_time = keep.fx_time
+	init(s)
+}
+
+init :: proc(s: ^State) {
+	s.center, s.center_target = 0.5, 0.5
+	if s.aspect == 0 do s.aspect = 393.0 / 852.0 // until the first draw tells us
+	minefield_init(s)
+	s.initialized = true
+}
+
+// Mines start coming. The ball carries on exactly as it was.
+start_run :: proc(s: ^State) {
+	s.phase = .Playing
+	s.run_time = 0
+	s.next_spawn = s.distance + FIRST_MINE_DISTANCE
+}
+
+play_sfx :: proc(s: ^State, kind: Sfx_Kind, gain: f32 = 1, rate: f32 = 1) {
+	if s.sfx_count < len(s.sfx) {
+		s.sfx[s.sfx_count] = {kind = kind, gain = gain, rate = rate}
+		s.sfx_count += 1
+	}
 }
 
 update :: proc(s: ^State, dt: f64) {
-	if !s.initialized {
-		s.center, s.center_target = 0.5, 0.5
-		if s.aspect == 0 do s.aspect = 393.0 / 852.0 // until the first draw tells us
-		minefield_init(s)
-		s.initialized = true
-	}
+	if !s.initialized do init(s)
 	s.fx_time += dt
 	fx_update_realtime(s, f32(dt))
 
@@ -180,7 +245,7 @@ update :: proc(s: ^State, dt: f64) {
 	wdt := f32(dt) * time_scale(s) // world dt, slowed briefly after impact
 	s.time += f64(wdt)
 
-	if s.phase == .Playing {
+	if s.phase != .Dead {
 		if pos, ok := steering_touch(s); ok {
 			s.center_target = clamp(pos.y, center_min(), center_max())
 		}
@@ -191,6 +256,7 @@ update :: proc(s: ^State, dt: f64) {
 	s.center += (s.center_target - s.center) * k
 
 	switch s.phase {
+	case .Ready:
 	case .Playing:
 		s.run_time += wdt
 		difficulty_update(s)
@@ -204,7 +270,7 @@ update :: proc(s: ^State, dt: f64) {
 	fx_update(s, wdt)
 
 	// Drop a shadow at fixed time steps, so spacing doesn't depend on frame rate.
-	if s.phase == .Playing && s.time >= s.next_shadow {
+	if s.phase != .Dead && s.time >= s.next_shadow {
 		s.trail[s.trail_head] = {distance = s.distance, y = ball_y(s)}
 		s.trail_head = (s.trail_head + 1) % SHADOW_COUNT
 		s.trail_len = min(s.trail_len + 1, SHADOW_COUNT)

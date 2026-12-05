@@ -6,13 +6,14 @@ installed to link). Run with:
 
 A bot plays perfectly by following the spawner's guaranteed lane, the way a
 player could by reading the field. If it ever dies, the "there's always a
-path" promise is broken. A second test kills the bot on purpose at different
+path" promise is broken. Another checks that not moving gets you killed fast. A third kills the bot on purpose at different
 points in the ramp and counts chain reactions.
 */
 package sim_test
 
 import "core:fmt"
 import "core:math/rand"
+import "core:slice"
 import "core:testing"
 
 import game "../../src/game"
@@ -59,6 +60,27 @@ lane_is_always_passable :: proc(t: ^testing.T) {
 				"aspect %.2f seed %d: bot died at %.1fs, score %d", aspect, seed, s.run_time, s.score)
 		}
 	}
+}
+
+@(test)
+standing_still_is_not_safe :: proc(t: ^testing.T) {
+	SEEDS :: 40
+	times: [SEEDS]f32
+	for seed in u64(1) ..= SEEDS {
+		s := new_state(393.0 / 852.0, seed + 500)
+		defer free(s)
+		// The start tap never drags, so it never steers: the ball stays put.
+		for _ in 0 ..< 60 * 120 {
+			game.update(s, DT)
+			if s.phase == .Dead do break
+		}
+		times[seed - 1] = s.phase == .Dead ? s.run_time : 999
+	}
+	slice.sort(times[:])
+	median := times[SEEDS / 2]
+	fmt.printfln("standing still: dies after %.1fs median, %.1fs worst", median, times[SEEDS - 1])
+	testing.expectf(t, median < 12, "standing still survives too long: median %.1fs", median)
+	testing.expectf(t, times[SEEDS - 1] < 60, "standing still survived %.1fs", times[SEEDS - 1])
 }
 
 @(test)

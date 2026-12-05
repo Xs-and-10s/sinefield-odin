@@ -49,6 +49,7 @@ lane_is_always_passable :: proc(t: ^testing.T) {
 		for seed in u64(1) ..= 40 {
 			s := new_state(aspect, seed)
 			defer free(s)
+			s.next_shield = 1e9 // no shields: a hit must mean a real death
 			// 4 minutes: past both ramps and well into the plateau.
 			for _ in 0 ..< 60 * 240 {
 				if y, ok := bot_target(s); ok do game.touch_move(s, 1, 0.8, y)
@@ -69,6 +70,7 @@ standing_still_is_not_safe :: proc(t: ^testing.T) {
 	for seed in u64(1) ..= SEEDS {
 		s := new_state(393.0 / 852.0, seed + 500)
 		defer free(s)
+		s.next_shield = 1e9
 		// The start tap never drags, so it never steers: the ball stays put.
 		for _ in 0 ..< 60 * 120 {
 			game.update(s, DT)
@@ -92,6 +94,7 @@ chains_rare_early_common_late :: proc(t: ^testing.T) {
 		for seed in u64(1) ..= RUNS {
 			s := new_state(393.0 / 852.0, seed + 1000)
 			defer free(s)
+			s.next_shield = 1e9
 			for _ in 0 ..< 60 * 300 {
 				if s.phase == .Dead {
 					if s.dead_time > 3 do break

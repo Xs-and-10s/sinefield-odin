@@ -24,8 +24,8 @@ MAX_EXPLOSIONS :: 64
 MAX_PARTICLES  :: 1024
 
 // Blast radius, as a fraction of the shorter screen side.
-BLAST_R_EARLY :: 0.14
-BLAST_R_LATE  :: 0.34
+BLAST_R_EARLY :: 0.05
+BLAST_R_LATE  :: 0.30
 BLAST_GROW    :: 0.20 // seconds for the shockwave to reach full radius
 BLAST_LIFE    :: 0.55 // seconds the ring and core stay visible
 CHAIN_BONUS   :: 1    // points per chained mine; 0 turns the bonus off
@@ -44,6 +44,7 @@ Explosion :: struct {
 	age:    f32, // negative while waiting to go off (chain delay)
 	radius: f32, // full blast radius, height units
 	big:    bool, // the ball's own explosion
+	size:   f32,  // the mine's size, 1..4
 	active: bool,
 }
 
@@ -73,8 +74,10 @@ time_scale :: proc(s: ^State) -> f32 {
 	return math.lerp(f32(1), f32(SLOWMO_SCALE), s.slowmo)
 }
 
+// Grows with intensity squared: density arrives fast now, so blasts lag
+// behind it to keep chains rare early.
 blast_radius :: proc(s: ^State) -> f32 {
-	return math.lerp(f32(BLAST_R_EARLY), f32(BLAST_R_LATE), s.intensity) * shorter(s)
+	return math.lerp(f32(BLAST_R_EARLY), f32(BLAST_R_LATE), s.intensity * s.intensity) * shorter(s)
 }
 
 // Screen shake offset in pixels, from smooth pseudo-noise so it rattles
@@ -107,12 +110,32 @@ fx_update_realtime :: proc(s: ^State, dt: f32) {
 // after it's queued. So start the boom now, freeze on the moment of contact
 // while it's on its way, and set off the visuals (ball_explode) as it arrives.
 // The freeze before the blast doubles as anticipation.
-ball_hit :: proc(s: ^State, mine_index: int) {
+// Returns false if a shield took the hit and the run goes on.
+ball_hit :: proc(s: ^State, mine_index: int) -> (dead: bool) {
+	if s.shield {
+		shield_break(s, mine_index)
+		return false
+	}
 	play_sfx(s, .Boom, 1.0, 0.85) // the ball's own blast: louder and deeper
 	s.hitstop = audio_sync + HITSTOP
 	s.impact_pending = true
 	s.impact_mine = mine_index
 	s.mines[mine_index].lit = true // don't let it count as passed while frozen
+	return true
+}
+
+// The shield pops instead of the ball: the mine blows (and can chain), the
+// screen kicks, and the ball gets a moment of grace to get clear.
+shield_break :: proc(s: ^State, mine_index: int) {
+	s.shield = false
+	s.invulnerable = SHIELD_GRACE
+	play_sfx(s, .Shield_Break, 0.6)
+	detonate(s, mine_index)
+	s.chain += CHAIN_BONUS // a mine destroyed is a mine passed
+	s.score_pop = 1
+	s.hitstop = 0.05
+	add_trauma(s, 0.45)
+	s.flash = max(s.flash, 0.4)
 }
 
 ball_explode :: proc(s: ^State) {
@@ -136,7 +159,7 @@ ball_explode :: proc(s: ^State) {
 	}
 	m := &s.mines[s.impact_mine]
 	m.alive = false
-	start_explosion(s, m.x, m.y, 0, false)
+	start_explosion(s, m.x, m.y, 0, false, m.size)
 
 	s.prev_best = s.settings.best
 	record_best(s)
@@ -149,7 +172,8 @@ detonate :: proc(s: ^State, i: int) {
 	if !m.alive || m.lit do return
 	m.lit = true
 	m.fuse = audio_sync
-	play_sfx(s, .Boom, 0.6, rand.float32_range(0.95, 1.3))
+	// Bigger mines boom louder and deeper.
+	play_sfx(s, .Boom, min(0.45 + 0.15 * m.size, 1), rand.float32_range(0.95, 1.3) / math.sqrt(m.size))
 }
 
 // Fuses burn in real time, like the audio they're waiting for.
@@ -159,17 +183,17 @@ burn_fuses :: proc(s: ^State, dt: f32) {
 		m.fuse -= dt
 		if m.fuse <= 0 {
 			m.alive = false
-			start_explosion(s, m.x, m.y, 0, false)
+			start_explosion(s, m.x, m.y, 0, false, m.size)
 		}
 	}
 }
 
-start_explosion :: proc(s: ^State, x, y, age: f32, big: bool) {
+start_explosion :: proc(s: ^State, x, y, age: f32, big: bool, size: f32 = 1) {
 	for &e in s.explosions {
 		if e.active do continue
-		r := blast_radius(s)
+		r := blast_radius(s) * math.sqrt(size) // bigger mines blast wider
 		if big do r = max(r, BLAST_R_EARLY * 1.4 * shorter(s))
-		e = {x = x, y = y, age = age, radius = r, big = big, active = true}
+		e = {x = x, y = y, age = age, radius = r, big = big, size = size, active = true}
 		if age >= 0 do explosion_burst(s, &e)
 		return
 	}
@@ -177,13 +201,13 @@ start_explosion :: proc(s: ^State, x, y, age: f32, big: bool) {
 
 // Sparks and shake at the moment an explosion actually goes off.
 explosion_burst :: proc(s: ^State, e: ^Explosion) {
-	n := e.big ? 70 : 45
+	n := e.big ? 70 : int(35 + 15 * e.size)
 	for _ in 0 ..< n {
 		a := rand.float32() * math.TAU
 		v := rand.float32_range(0.1, 1.0)
 		v = v * v * 1.6 // most sparks slow, a few fast
 		emit(s, e.x, e.y, math.cos(a) * v, math.sin(a) * v, rand.float32_range(0.25, 0.8),
-			mine_r_h(s) * rand.float32_range(0.12, 0.3), false)
+			MINE_R * shorter(s) * rand.float32_range(0.12, 0.3) * math.sqrt(max(e.size, 1)), false)
 	}
 	if !e.big {
 		add_trauma(s, 0.3)
@@ -212,18 +236,17 @@ fx_update :: proc(s: ^State, wdt: f32) {
 		}
 		// Chain: any live mine the growing shockwave touches.
 		if e.age < BLAST_GROW {
-			r := e.radius * ease_out(e.age / BLAST_GROW) + mine_r_h(s)
+			reach := e.radius * ease_out(e.age / BLAST_GROW)
 			for &m, i in s.mines {
 				if !m.alive || m.lit do continue
+				r := reach + m.half
 				dx := (m.x - e.x) * s.aspect
 				dy := m.y - e.y
 				if dx * dx + dy * dy < r * r {
 					detonate(s, i)
-					if s.phase == .Dead {
-						s.chain += CHAIN_BONUS
-						s.score_pop = 1
-						record_best(s)
-					}
+					s.chain += CHAIN_BONUS
+					s.score_pop = 1
+					if s.phase == .Dead do record_best(s)
 				}
 			}
 		}
@@ -246,8 +269,12 @@ ease_out :: proc(x: f32) -> f32 {
 	return 1 - (1 - t) * (1 - t) * (1 - t)
 }
 
+total_score :: proc(s: ^State) -> int {
+	return s.score + s.chain + s.bonus
+}
+
 record_best :: proc(s: ^State) {
-	total := s.score + s.chain
+	total := total_score(s)
 	if total > s.settings.best {
 		s.settings.best = total
 		s.settings_dirty = true

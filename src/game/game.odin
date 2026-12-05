@@ -14,6 +14,7 @@ Files in this package:
 	game.odin       state, input, the per-frame update
 	minefield.odin  difficulty ramp, fair mine spawning, scoring, collisions
 	fx.odin         explosions, chain reactions, particles, shake, hit-stop
+	pickups.odin    +5 bonuses and shields
 	audio.odin      procedural sound: explosion, ball tone, mixing
 	draw.odin       rendering and the HUD
 
@@ -104,8 +105,9 @@ State :: struct {
 	sfx:       [16]Sfx, // sounds requested this frame; the audio mixer drains them
 	sfx_count: int,
 
-	using field: Minefield,
-	using fx:    Fx,
+	using field:   Minefield,
+	using fx:      Fx,
+	using pickups: Pickups,
 }
 
 on_mute_button :: proc(s: ^State, x, y: f32) -> bool {
@@ -215,6 +217,7 @@ init :: proc(s: ^State) {
 	s.center, s.center_target = 0.5, 0.5
 	if s.aspect == 0 do s.aspect = 393.0 / 852.0 // until the first draw tells us
 	minefield_init(s)
+	pickups_init(s)
 	s.initialized = true
 }
 
@@ -267,6 +270,7 @@ update :: proc(s: ^State, dt: f64) {
 	s.distance += s.speed * wdt
 
 	minefield_update(s, wdt)
+	pickups_update(s, wdt)
 	fx_update(s, wdt)
 
 	// Drop a shadow at fixed time steps, so spacing doesn't depend on frame rate.

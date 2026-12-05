@@ -17,6 +17,7 @@ constants (amplitude, frequency, lerp speed, `SHOW_CENTER`) are at the top of
 | `src/game/minefield.odin`    | Difficulty ramp, fair mine spawning, scoring, collisions.               |
 | `src/game/fx.odin`           | Explosions, chain reactions, particles, shake, flash, hit-stop.         |
 | `src/game/draw.odin`         | Rendering and the HUD (score, mute button, start and game-over text).   |
+| `src/game/pickups.odin`      | +5 bonuses and shields.                                                 |
 | `src/game/audio.odin`        | Procedural sound: explosion sample, ball tone, main-thread mixer.       |
 | `tests/sim/`                 | Headless simulation tests: fairness and chain-reaction frequency.       |
 | `ios/project.yml`            | XcodeGen spec for the iOS app target.                                   |
@@ -93,9 +94,13 @@ explosions. The speaker button (top right) mutes; the best score and mute
 setting are saved in SDL's pref folder.
 
 Difficulty ramps in two stages by time survived: mines get denser
-(`GAP_START` to `GAP_MIN` over `DENSITY_RAMP_SECONDS`), then the scroll speeds
-up (`SPEED_START` to `SPEED_MAX` over `SPEED_RAMP_SECONDS`). Blast radius grows
-across both stages, so chains are rare early and common late.
+(`GAP_START` to `GAP_MIN` over `DENSITY_RAMP_SECONDS`, front-loaded), then the
+scroll speeds up (`SPEED_START` to `SPEED_MAX` over `SPEED_RAMP_SECONDS`).
+Mines range from 1x to 4x size (big ones rarer, and only later). Blast radius
+grows with intensity squared, so chains are rare early and common late.
+
+Pickups (`pickups.odin`), sky blue: a +5 placed right beside a mine (risk for
+reward), and a shield that absorbs one hit. Shields don't stack.
 
 Fairness: the spawner walks a hidden lane tall enough for the ball's whole
 swing and never places a mine in it. See the comment at the top of

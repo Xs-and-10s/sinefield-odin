@@ -73,16 +73,17 @@ schedule_shield :: proc(s: ^State) {
 
 pickup_r_h :: proc(s: ^State) -> f32 { return PICKUP_R * shorter(s) }
 
-// Called right after a mine spawns: maybe put a pickup beside it.
-maybe_spawn_pickup :: proc(s: ^State, m: ^Mine) {
+// Called right after a mine spawns, t seconds into the run's ramp: maybe put a
+// pickup beside it. Uses the spawn's generator, after the field's own draws.
+maybe_spawn_pickup :: proc(s: ^State, m: ^Mine, t: f32) {
 	kind: Pickup_Kind
 	switch {
-	case !s.shield && s.run_time >= s.next_shield:
+	case !s.shield && t >= s.next_shield:
 		kind = .Shield
-		schedule_shield(s)
-	case s.run_time >= s.next_bonus:
+		s.next_shield = t + rand.float32_range(SHIELD_EVERY[0], SHIELD_EVERY[1])
+	case t >= s.next_bonus:
 		kind = .Bonus
-		s.next_bonus = s.run_time + rand.float32_range(BONUS_EVERY[0], BONUS_EVERY[1])
+		s.next_bonus = t + rand.float32_range(BONUS_EVERY[0], BONUS_EVERY[1])
 	case:
 		return
 	}

@@ -24,6 +24,18 @@ get there. Mines are placed anywhere else, so there are usually several
 paths; the lane only guarantees there's at least one. A big mine can overlap
 the next one in x, so the lane holds still while a new mine would overlap an
 older one; that way the ball's spot in the lane is clear of both.
+
+Determinism (for races): a run has a seed, and every spawn draws from its own
+random generator made from (seed, spawn index). Spawns happen at fixed run
+distances, and each spawn's difficulty comes from the ramp time at that
+distance, not from the clock. So the same seed gives the same mines and lane
+whatever the frame rate, hit-stop or slow-mo, and no float math here goes
+through libm (no pow or exp), so iOS and Android agree bit for bit. Two
+things stay personal: aimed mines aim at your own ball, and pickups depend on
+your shield (shield timing restarts when yours breaks). Neither moves the
+lane or changes any later spawn. Screens with a different aspect ratio get the
+same sequence of choices, but sizes and gaps in screen widths differ, so a
+fair race also needs the same aspect (all recent iPhones are about 0.46).
 */
 package game
 
@@ -75,20 +87,44 @@ Mine :: struct {
 	lit:    bool, // fuse burning: it blows when its sound arrives
 	fuse:   f32,  // seconds left
 	lane:   f32,  // the guaranteed path's height when this mine spawned (for tests and debugging)
+	index:  u32,  // spawn number within the run
+	born:   f32,  // run distance at which it spawned
 }
 
 Minefield :: struct {
-	mines:      [MAX_MINES]Mine,
-	next_spawn: f32, // the distance at which the next mine appears
-	lane:       f32, // height of the guaranteed path at the spawn edge
-	intensity:  f32, // 0..1 across both ramps; scales blast radius and mine size
-	density:    f32, // 0..1 progress through the density ramp
+	mines:        [MAX_MINES]Mine,
+	seed:         u64, // this run's field: the same seed gives the same mines everywhere
+	spawn_index:  u32, // how many spawns so far this run
+	run_distance: f32, // how far the world has scrolled since the run started
+	next_spawn:   f32, // the run distance at which the next mine appears
+	reach_key:    f32, // furthest right edge of any spawned mine, as (spawn distance + width)
+	lane:         f32, // height of the guaranteed path at the spawn edge
+	intensity:    f32, // 0..1 across both ramps; scales blast radius and mine size
+	density:      f32, // 0..1 progress through the density ramp
 }
 
 minefield_init :: proc(s: ^State) {
 	s.speed = SPEED_START
+	s.lane = 0.5
+}
+
+// Reset the field for a run on this seed.
+minefield_start :: proc(s: ^State, seed: u64) {
+	s.seed = seed
+	s.spawn_index = 0
+	s.run_distance = 0
 	s.next_spawn = FIRST_MINE_DISTANCE
-	s.lane = s.center
+	s.reach_key = -1e9
+	s.lane = 0.5
+}
+
+// A generator seed for one spawn: splitmix64 of (seed, index), so nearby
+// indices give unrelated streams.
+spawn_seed :: proc(seed: u64, index: u32) -> u64 {
+	z := seed + (u64(index) + 1) * 0x9E3779B97F4A7C15
+	z = (z ~ (z >> 30)) * 0xBF58476D1CE4E5B9
+	z = (z ~ (z >> 27)) * 0x94D049BB133111EB
+	return z ~ (z >> 31)
 }
 
 smoothstep :: proc(x: f32) -> f32 {
@@ -101,14 +137,52 @@ ease_out_quad :: proc(x: f32) -> f32 {
 	return 1 - (1 - t) * (1 - t)
 }
 
-// Stage 1, then stage 2. Returns the current spawn gap.
-difficulty_update :: proc(s: ^State) -> (gap: f32) {
-	d := ease_out_quad(s.run_time / DENSITY_RAMP_SECONDS)
-	v := smoothstep((s.run_time - DENSITY_RAMP_SECONDS) / SPEED_RAMP_SECONDS)
-	s.speed = math.lerp(f32(SPEED_START), f32(SPEED_MAX), v)
-	s.intensity = (d + v) / 2
-	s.density = d
-	return math.lerp(f32(GAP_START), f32(GAP_MIN), d)
+Difficulty :: struct {
+	speed, gap, intensity, density: f32,
+}
+
+// Stage 1, then stage 2, at t seconds into a run.
+difficulty_at :: proc(t: f32) -> Difficulty {
+	d := ease_out_quad(t / DENSITY_RAMP_SECONDS)
+	v := smoothstep((t - DENSITY_RAMP_SECONDS) / SPEED_RAMP_SECONDS)
+	return {
+		speed     = math.lerp(f32(SPEED_START), f32(SPEED_MAX), v),
+		gap       = math.lerp(f32(GAP_START), f32(GAP_MIN), d),
+		intensity = (d + v) / 2,
+		density   = d,
+	}
+}
+
+// The scroll speed and blast size follow the clock, frame by frame.
+difficulty_update :: proc(s: ^State) {
+	diff := difficulty_at(s.run_time)
+	s.speed, s.intensity, s.density = diff.speed, diff.intensity, diff.density
+}
+
+// How far the world has scrolled t seconds into a run: the integral of the
+// speed ramp (the integral of smoothstep on 0..u is u^3 - u^4/2).
+ramp_distance :: proc(t: f64) -> f64 {
+	d := SPEED_START * min(t, DENSITY_RAMP_SECONDS)
+	if t > DENSITY_RAMP_SECONDS {
+		u := min((t - DENSITY_RAMP_SECONDS) / SPEED_RAMP_SECONDS, 1)
+		d += SPEED_RAMP_SECONDS * (SPEED_START * u + (SPEED_MAX - SPEED_START) * (u * u * u - u * u * u * u / 2))
+	}
+	if t > DENSITY_RAMP_SECONDS + SPEED_RAMP_SECONDS {
+		d += SPEED_MAX * (t - DENSITY_RAMP_SECONDS - SPEED_RAMP_SECONDS)
+	}
+	return d
+}
+
+// The inverse: seconds into a run at which the world has scrolled d. Found by
+// bisection (speed never drops below SPEED_START, so t <= d / SPEED_START).
+ramp_time_at :: proc(d: f32) -> f32 {
+	lo, hi := f64(0), f64(d) / SPEED_START
+	for _ in 0 ..< 48 {
+		mid := (lo + hi) / 2
+		if ramp_distance(mid) < f64(d) do lo = mid
+		else do hi = mid
+	}
+	return f32((lo + hi) / 2)
 }
 
 ball_half_w :: proc(s: ^State) -> f32 { return ball_half_h(s) / s.aspect }
@@ -123,11 +197,7 @@ minefield_update :: proc(s: ^State, wdt: f32) {
 
 	if s.phase != .Playing do return
 
-	if s.distance >= s.next_spawn {
-		gap := difficulty_update(s)
-		if m := spawn_mine(s, gap); m != nil do maybe_spawn_pickup(s, m)
-		s.next_spawn = s.distance + gap * rand.float32_range(1 - GAP_JITTER, 1 + GAP_JITTER)
-	}
+	for s.run_distance >= s.next_spawn do spawn_next(s)
 
 	// Score and collide.
 	bx := BALL_X * s.aspect
@@ -149,30 +219,43 @@ minefield_update :: proc(s: ^State, wdt: f32) {
 	}
 }
 
-spawn_mine :: proc(s: ^State, gap: f32) -> ^Mine {
-	slot: ^Mine
-	for &m in s.mines {
-		if !m.alive { slot = &m; break }
-	}
-	if slot == nil do return nil
+// The next spawn, at run distance s.next_spawn. Everything that shapes later
+// spawns (the next gap, the lane, the size) is drawn first, from this spawn's
+// own generator; the personal parts (aim, pickups) come last.
+spawn_next :: proc(s: ^State) {
+	at := s.next_spawn
+	index := s.spawn_index
+	s.spawn_index += 1
 
-	size_max := math.lerp(f32(SIZE_MAX_START), f32(SIZE_MAX_END), s.intensity)
-	size := 1 + (size_max - 1) * math.pow(rand.float32(), SIZE_SKEW)
+	state := rand.create(spawn_seed(s.seed, index))
+	context.random_generator = rand.default_random_generator(&state)
+
+	t := ramp_time_at(at)
+	diff := difficulty_at(t)
+	s.next_spawn = at + diff.gap * rand.float32_range(1 - GAP_JITTER, 1 + GAP_JITTER)
+	if m := spawn_mine(s, index, at, diff); m != nil do maybe_spawn_pickup(s, m, t)
+}
+
+// SIZE_SKEW is 2.5: u^2.5 without pow, so every platform gets the same bits.
+skew :: proc(u: f32) -> f32 {
+	#assert(SIZE_SKEW == 2.5)
+	return u * u * math.sqrt(u)
+}
+
+spawn_mine :: proc(s: ^State, index: u32, at: f32, diff: Difficulty) -> ^Mine {
+	size_max := math.lerp(f32(SIZE_MAX_START), f32(SIZE_MAX_END), diff.intensity)
+	size := 1 + (size_max - 1) * skew(rand.float32())
 	half := MINE_R * shorter(s) * size
-	x := 1 + half / s.aspect // just off the right edge
 
 	// Hold the lane while the new mine would overlap an older one in x: the
-	// ball must then be clear of both at once.
-	reach: f32 = -1e9
-	for m in s.mines {
-		if m.alive do reach = max(reach, m.x + m.half / s.aspect)
-	}
-	overlaps := reach + 2 * ball_half_w(s) >= x - half / s.aspect
+	// ball must then be clear of both at once. Every mine ever spawned counts,
+	// even ones you blew up, so your play can't change the lane.
+	overlaps := s.reach_key - at + 2 * ball_half_w(s) >= 0
 
 	// Move the lane by at most what a player can follow before the next mine.
 	prev := s.lane
 	if !overlaps && rand.float32() >= LANE_HOLD {
-		seconds := gap / max(s.speed, 0.01)
+		seconds := diff.gap / max(diff.speed, 0.01)
 		max_dy := LANE_VSPEED * seconds
 		s.lane += rand.float32_range(-max_dy, max_dy)
 		// Bounce off the edges rather than sticking to them.
@@ -183,28 +266,39 @@ spawn_mine :: proc(s: ^State, gap: f32) -> ^Mine {
 	}
 
 	// Place it; if a big one won't fit beside the lane, try a 1x one.
-	y, ok := place_mine(s, prev, half)
+	y, ok := place_mine(s, prev, half, diff.density)
 	if !ok {
 		size = 1
 		half = MINE_R * shorter(s)
-		y, ok = place_mine(s, prev, half)
+		y, ok = place_mine(s, prev, half, diff.density)
 		if !ok do return nil // the band fills the screen (tiny window); skip this one
 	}
+	s.reach_key = max(s.reach_key, at + 2 * half / s.aspect)
+
+	slot: ^Mine
+	for &m in s.mines {
+		if !m.alive { slot = &m; break }
+	}
+	if slot == nil do return nil
 
 	slot^ = {
-		x     = 1 + half / s.aspect,
+		// Just off the right edge at distance `at`; the frame may have
+		// scrolled a little past it.
+		x     = 1 + half / s.aspect - (s.run_distance - at),
 		y     = y,
 		half  = half,
 		size  = size,
 		alive = true,
 		lane  = s.lane,
+		index = index,
+		born  = at,
 	}
 	return slot
 }
 
 // A height for a mine of this size that keeps clear of the band the ball
 // sweeps while following the lane from prev to s.lane.
-place_mine :: proc(s: ^State, prev, half: f32) -> (y: f32, ok: bool) {
+place_mine :: proc(s: ^State, prev, half, density: f32) -> (y: f32, ok: bool) {
 	half_band := AMPLITUDE + ball_half_h(s) + half + LANE_MARGIN
 	keep_lo := min(prev, s.lane) - half_band
 	keep_hi := max(prev, s.lane) + half_band
@@ -217,8 +311,9 @@ place_mine :: proc(s: ^State, prev, half: f32) -> (y: f32, ok: bool) {
 	u := rand.float32() * total
 	y = u < below ? half + u : keep_hi + (u - below)
 
-	// Or aim it at the ball, if that doesn't block the lane.
-	if rand.float32() < math.lerp(f32(AIM_START), f32(AIM_END), s.density) {
+	// Or aim it at the ball, if that doesn't block the lane. This is the one
+	// personal part of the field: it aims at your ball, not someone else's.
+	if rand.float32() < math.lerp(f32(AIM_START), f32(AIM_END), density) {
 		aim := s.center + rand.float32_range(-AIM_SPREAD, AIM_SPREAD) * AMPLITUDE
 		aim = clamp(aim, half, 1 - half)
 		if aim < keep_lo || aim > keep_hi do y = aim

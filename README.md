@@ -80,8 +80,10 @@ If none is found it stops with a message saying what to install.
 
 ## Gameplay and tuning
 
-The game opens on "TAP TO START" with the ball already bobbing; the start tap
-doesn't steer (a finger only steers once it drags). The sineball navigates
+The game opens on a start screen with the ball already bobbing and two
+buttons: SOLO starts a run (the tap doesn't steer; a finger only steers once
+it drags), and RACE is dimmed with "COMING SOON" for now. A finger anywhere
+else steers the ball, just to play with it. The sineball navigates
 through the minefield: it stays at a fixed x (`BALL_X`) and mines scroll in
 from the right. Each mine passed is a point. Touch one and both explode; any
 mine the blast reaches explodes too, and each chained mine adds a bonus point.
@@ -106,6 +108,12 @@ Fairness: the spawner walks a hidden lane tall enough for the ball's whole
 swing and never places a mine in it. See the comment at the top of
 `minefield.odin`. All tuning constants sit at the top of each file.
 
+Seeds (for the coming Race mode): each run has a seed, and each spawn draws
+from its own generator made from (seed, spawn index) at a fixed run distance,
+with difficulty taken from the ramp time at that distance. So one seed gives
+the same mines and lane at any frame rate. Aimed mines and pickups stay
+personal (they follow your ball and your shield). Solo picks a random seed.
+
 ### Tests
 
 ```sh
@@ -114,7 +122,9 @@ odin test tests/sim
 
 A bot that does nothing must die quickly (median under 12 s). A bot that follows the hidden lane plays four minutes on 40 seeds in
 portrait, landscape and iPad shapes and must never die. A second test dies on
-purpose at different times and prints how often chains happen. SDL3 has to be
+purpose at different times and prints how often chains happen. Others check
+that a seed makes the identical field at a steady 60 Hz and at a ragged
+30-120 Hz with hitches, and that SOLO starts while RACE doesn't. SDL3 has to be
 installed for it to link (no window opens).
 
 ## iOS

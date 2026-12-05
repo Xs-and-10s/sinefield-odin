@@ -27,6 +27,7 @@ x is first multiplied by the aspect ratio (width / height).
 package game
 
 import "core:math"
+import "core:math/rand"
 
 MAX_TOUCHES :: 10
 
@@ -84,6 +85,7 @@ State :: struct {
 	settings:       Settings,
 	settings_dirty: bool, // the app saves and clears this
 	mute_button:    [4]f32, // x0, y0, x1, y1 in 0..1, set by draw
+	race_nudge:     f32,    // 1 right after RACE is tapped, fading to 0: "coming soon"
 
 	center:        f32, // current center line height, 0..1
 	center_target: f32, // where it is heading
@@ -112,6 +114,33 @@ State :: struct {
 	using background: Background,
 }
 
+Menu_Button :: enum {
+	None,
+	Solo,
+	Race,
+}
+
+// A start-screen button's rectangle, x0, y0, x1, y1 in 0..1. Computed from
+// the screen shape alone, so input and drawing agree without a draw first.
+menu_button_rect :: proc(s: ^State, b: Menu_Button) -> [4]f32 {
+	if b == .None do return {}
+	portrait := s.aspect < 1
+	w_h: f32 = portrait ? 0.62 * s.aspect : 0.45 // width in height units
+	w := w_h / s.aspect
+	h: f32 = portrait ? 0.075 : 0.12
+	cy: f32 = portrait ? 0.66 : 0.58
+	if b == .Race do cy += h * 1.35
+	return {0.5 - w / 2, cy - h / 2, 0.5 + w / 2, cy + h / 2}
+}
+
+menu_button_at :: proc(s: ^State, x, y: f32) -> Menu_Button {
+	for b in Menu_Button {
+		r := menu_button_rect(s, b)
+		if r[2] > r[0] && x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3] do return b
+	}
+	return .None
+}
+
 on_mute_button :: proc(s: ^State, x, y: f32) -> bool {
 	b := s.mute_button
 	return b[2] > b[0] && x >= b[0] && x <= b[2] && y >= b[1] && y <= b[3]
@@ -124,11 +153,20 @@ touch_down :: proc(s: ^State, id: u64, x, y: f32) {
 		s.settings_dirty = true
 		ui = true
 	} else if s.phase == .Ready {
-		start_run(s)
-		passive = true
+		// The start screen: SOLO starts, RACE isn't ready yet, and a finger
+		// anywhere else steers the bobbing ball, just to play with it.
+		switch menu_button_at(s, x, y) {
+		case .Solo:
+			start_solo(s)
+			passive = true
+		case .Race:
+			s.race_nudge = 1
+			ui = true
+		case .None:
+		}
 	} else if s.phase == .Dead && s.dead_time >= RESTART_DELAY {
 		restart(s)
-		start_run(s)
+		start_solo(s)
 		passive = true
 	}
 	for &t in s.touches {
@@ -224,11 +262,17 @@ init :: proc(s: ^State) {
 	s.initialized = true
 }
 
-// Mines start coming. The ball carries on exactly as it was.
-start_run :: proc(s: ^State) {
+// Mines start coming, on the field for this seed. The ball carries on exactly
+// as it was. Solo picks a fresh seed; a race will use the one everybody shares.
+start_run :: proc(s: ^State, seed: u64) {
+	if !s.initialized do init(s)
 	s.phase = .Playing
 	s.run_time = 0
-	s.next_spawn = s.distance + FIRST_MINE_DISTANCE
+	minefield_start(s, seed)
+}
+
+start_solo :: proc(s: ^State) {
+	start_run(s, rand.uint64())
 }
 
 play_sfx :: proc(s: ^State, kind: Sfx_Kind, gain: f32 = 1, rate: f32 = 1) {
@@ -241,6 +285,7 @@ play_sfx :: proc(s: ^State, kind: Sfx_Kind, gain: f32 = 1, rate: f32 = 1) {
 update :: proc(s: ^State, dt: f64) {
 	if !s.initialized do init(s)
 	s.fx_time += dt
+	s.race_nudge = max(s.race_nudge - f32(dt) * 1.5, 0)
 	fx_update_realtime(s, f32(dt))
 
 	// Hit-stop: the whole world freezes for a few frames on impact.
@@ -271,6 +316,7 @@ update :: proc(s: ^State, dt: f64) {
 		s.speed *= math.exp(-DEATH_BRAKE * wdt) // the world coasts to a stop
 	}
 	s.distance += s.speed * wdt
+	if s.phase == .Playing do s.run_distance += s.speed * wdt
 
 	minefield_update(s, wdt)
 	pickups_update(s, wdt)

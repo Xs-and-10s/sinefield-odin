@@ -74,20 +74,38 @@ If none is found it stops with a message saying what to install.
 
 ## iOS
 
+Needs an Apple Silicon Mac, Xcode, and XcodeGen (`brew install xcodegen`).
+
+**Simulator**
+
 ```sh
 scripts/fetch_sdl_ios.sh                     # once: vendor/SDL3.xcframework
+scripts/build_ios_lib.sh iphonesimulator     # optional: check the Odin side alone
 cd ios && xcodegen generate && open Sinefield.xcodeproj
 ```
 
-Then pick a simulator and Run. For a device, set `DEVELOPMENT_TEAM` and a real
-`PRODUCT_BUNDLE_IDENTIFIER` in `ios/project.yml`, regenerate, and Run.
+In Xcode pick any iPhone simulator and press Run. In the Simulator, click and
+drag to touch.
+
+**iPhone**
+
+1. Edit `ios/project.yml`: set `DEVELOPMENT_TEAM` to your team id (Xcode →
+   Settings → Accounts shows it; a free Apple ID works) and change
+   `PRODUCT_BUNDLE_IDENTIFIER` to something unique to you.
+2. `cd ios && xcodegen generate`, then open the project.
+3. Plug in the phone, trust the Mac, and turn on Developer Mode
+   (Settings → Privacy & Security) if it asks.
+4. Pick the phone as the run destination and press Run. With a free Apple ID,
+   the first launch needs Settings → General → VPN & Device Management →
+   trust your developer certificate.
+
+Re-run `xcodegen generate` after editing `project.yml`; it overwrites
+changes made in Xcode's project settings.
 
 The Xcode pre-build phase runs `scripts/build_ios_lib.sh`, which picks
-`iphone` or `iphonesimulator` from Xcode's `PLATFORM_NAME`. Xcode does not see
-your shell `PATH`, so if `odin` is not in `~/odin`, `/opt/homebrew/bin` or
-`/usr/local/bin`, set `ODIN` in the script phase or your environment.
-
-You can build the library alone with `scripts/build_ios_lib.sh iphonesimulator`.
+`iphone` or `iphonesimulator` from Xcode's `PLATFORM_NAME`. Xcode doesn't see
+your shell `PATH`. If the build says odin isn't found, create
+`ios/local.env` (git-ignored) containing `ODIN=/path/to/odin`.
 
 ## Not verified yet
 

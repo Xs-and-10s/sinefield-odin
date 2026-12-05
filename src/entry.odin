@@ -22,6 +22,7 @@ import sdl "vendor:sdl3"
 
 _ :: runtime // used only on iOS; keeps -vet happy on desktop
 _ :: c
+_ :: os // used only on desktop
 
 main :: proc() {
 	when !IS_MOBILE {

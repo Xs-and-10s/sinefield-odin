@@ -9,15 +9,17 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 
-# Xcode does not inherit your shell PATH. Set ODIN in your environment or
-# ios/project.yml if odin is somewhere else.
+# Xcode does not inherit your shell PATH. If odin isn't found below, put
+#   ODIN=/path/to/odin
+# in ios/local.env (git-ignored).
+[[ -f "$ROOT/ios/local.env" ]] && source "$ROOT/ios/local.env"
 ODIN="${ODIN:-}"
 if [[ -z "$ODIN" ]]; then
-	for cand in "$(command -v odin || true)" "$HOME/odin/odin" "/opt/homebrew/bin/odin" "/usr/local/bin/odin"; do
+	for cand in "$(command -v odin || true)" "$HOME/odin/odin" "$HOME/Odin/odin" "$HOME/dev/odin/odin" "$HOME/dev/Odin/odin" "/opt/homebrew/bin/odin" "/usr/local/bin/odin"; do
 		if [[ -n "$cand" && -x "$cand" ]]; then ODIN="$cand"; break; fi
 	done
 fi
-[[ -x "$ODIN" ]] || { echo "error: odin not found; set ODIN=/path/to/odin" >&2; exit 1; }
+[[ -x "$ODIN" ]] || { echo "error: odin not found. Put ODIN=/path/to/odin in ios/local.env" >&2; exit 1; }
 
 PLATFORM="${PLATFORM_NAME:-${1:-iphonesimulator}}"
 case "$PLATFORM" in

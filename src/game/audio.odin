@@ -29,13 +29,18 @@ import sdl "vendor:sdl3"
 AUDIO_RATE   :: 48000
 AUDIO_AHEAD  :: 0.03  // seconds of sound kept queued
 AUDIO_DEVICE_FRAMES :: "256" // per device buffer (~5 ms); SDL's default 1024 added ~60 ms of lag
+// How much later a sound is heard than a frame drawn at the same moment is
+// seen: device buffers (~6 x 5 ms) and the speaker path, minus the display's
+// own ~1-2 frames. The tone is synthesized this far ahead. Raise it if the
+// tone still trails the ball; lower it if it leads.
+AUDIO_SYNC :: 0.015
 AUDIO_CHUNK  :: 256   // samples synthesized per step
 MAX_VOICES   :: 12
 
 TONE_LOW     :: 330.0 // Hz at the bottom of the screen
 TONE_HIGH    :: 990.0 // Hz at the top
 TONE_WAVE    :: Tone_Wave.Square
-TONE_GAIN    :: 0.04  // square waves are loud for their size
+TONE_GAIN    :: 0.025 // quiet: a backing hum, not a lead; square waves are loud for their size
 TONE_SWELL   :: 0.35  // extra loudness at a peak or trough
 TONE_LOWPASS :: 3500.0 // Hz; takes the fizz off the edges
 
@@ -149,23 +154,44 @@ audio_pump :: proc(a: ^Audio, s: ^State) {
 	// now instead of after it. The tone loses a few ms, which the boom hides.
 	if started do sdl.ClearAudioStream(a.stream)
 
-	// Targets for this frame; the synth glides toward them per sample.
-	target_freq, target_gain := tone_targets(s)
-	target_master: f32 = s.settings.muted ? 0 : 1
-
-	ahead := c.int(AUDIO_AHEAD * AUDIO_RATE * size_of(f32))
-	for sdl.GetAudioStreamQueued(a.stream) < ahead {
-		synth(a, target_freq, target_gain, target_master)
+	src := Tone_Source{
+		time   = s.time,
+		center = s.center,
+		target = s.center_target,
+		alive  = s.phase != .Dead,
+	}
+	master: f32 = s.settings.muted ? 0 : 1
+	bytes_per_second := f64(AUDIO_RATE * size_of(f32))
+	ahead := c.int(AUDIO_AHEAD * bytes_per_second)
+	for {
+		queued := sdl.GetAudioStreamQueued(a.stream)
+		if queued >= ahead do break
+		// This chunk will be heard after what's queued ahead of it plays,
+		// so synthesize the ball as it will be then.
+		t0 := s.time + f64(queued) / bytes_per_second + AUDIO_SYNC
+		synth(a, src, t0, master)
 		sdl.PutAudioStreamData(a.stream, &a.buf[0], c.int(size_of(a.buf)))
 	}
 }
 
-// Pitch from the ball's height; loudness swells at each turn and goes
-// quiet when the ball is gone.
-tone_targets :: proc(s: ^State) -> (freq, gain: f32) {
-	y := ball_y(s)
+// A snapshot of what the tone needs, so the synth can work out where the
+// ball will be a few milliseconds from now.
+Tone_Source :: struct {
+	time:   f64, // game time of the snapshot
+	center: f32,
+	target: f32, // where the center line is heading
+	alive:  bool,
+}
+
+// Pitch and loudness at game time t. Pitch follows the ball's height;
+// loudness swells at each peak and trough and goes quiet once the ball is gone.
+tone_at :: proc(src: Tone_Source, t: f64) -> (freq, gain: f32) {
+	ahead := f32(max(t - src.time, 0))
+	center := src.target + (src.center - src.target) * math.exp(-CENTER_LERP * ahead)
+	w := math.sin(f32(t) * FREQUENCY_HZ * math.TAU)
+	y := center + AMPLITUDE * w
 	freq = f32(TONE_LOW) * math.pow(f32(TONE_HIGH / TONE_LOW), clamp(1 - y, 0, 1))
-	gain = s.phase == .Dead ? 0 : TONE_GAIN * (1 + TONE_SWELL * turn_glow(s))
+	gain = src.alive ? TONE_GAIN * (1 + TONE_SWELL * math.pow(abs(w), GLOW_SHARPNESS)) : 0
 	return
 }
 
@@ -179,11 +205,15 @@ start_voice :: proc(a: ^Audio, e: Sfx) {
 	a.voices[slot] = {rate = e.rate, gain = e.gain, active = true}
 }
 
-synth :: proc(a: ^Audio, target_freq, target_gain, target_master: f32) {
-	glide := f32(1 - math.exp(-1.0 / (0.01 * AUDIO_RATE))) // ~10 ms smoothing
+// Fills a.buf; sample i is heard at game time t0 + i / AUDIO_RATE.
+synth :: proc(a: ^Audio, src: Tone_Source, t0: f64, target_master: f32) {
+	// Pitch is computed exactly per sample (no smoothing, so no lag). Only
+	// loudness changes are smoothed, over ~3 ms, to avoid clicks.
+	glide := f32(1 - math.exp(-1.0 / (0.003 * AUDIO_RATE)))
 	lp_k := f32(1 - math.exp(-math.TAU * TONE_LOWPASS / AUDIO_RATE))
-	for &out in a.buf {
-		a.tone_freq += (target_freq - a.tone_freq) * glide
+	for &out, n in a.buf {
+		target_freq, target_gain := tone_at(src, t0 + f64(n) / AUDIO_RATE)
+		a.tone_freq = target_freq
 		a.tone_gain += (target_gain - a.tone_gain) * glide
 		a.master += (target_master - a.master) * glide
 

@@ -31,7 +31,7 @@ BLAST_LIFE    :: 0.55 // seconds the ring and core stay visible
 CHAIN_DELAY   :: 0.05 // a beat between links so a chain reads as a ripple
 CHAIN_BONUS   :: 1    // points per chained mine; 0 turns the bonus off
 
-HITSTOP       :: 0.085 // seconds frozen on impact
+HITSTOP       :: 0.13  // seconds frozen on impact; long enough for the boom to land inside it
 SLOWMO_TIME   :: 0.45  // seconds to recover from slow-mo after the freeze
 SLOWMO_SCALE  :: 0.25  // time speed at the start of slow-mo
 SHAKE_PX      :: 0.035 // max shake offset, as a fraction of screen height

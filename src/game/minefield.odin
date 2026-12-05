@@ -58,6 +58,8 @@ Mine :: struct {
 	x, y:   f32, // x in screen widths, y in screen heights
 	alive:  bool,
 	scored: bool,
+	lit:    bool, // fuse burning: it blows when its sound arrives
+	fuse:   f32,  // seconds left
 	lane:   f32, // the guaranteed path's height when this mine spawned (for tests and debugging)
 }
 
@@ -123,7 +125,7 @@ minefield_update :: proc(s: ^State, wdt: f32) {
 			s.score_pop = 1
 		}
 		// Square against square.
-		if abs(mx - bx) < bh + hit_r && abs(m.y - by) < bh + hit_r {
+		if !m.lit && abs(mx - bx) < bh + hit_r && abs(m.y - by) < bh + hit_r {
 			ball_hit(s, i)
 			return
 		}

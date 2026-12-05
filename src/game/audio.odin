@@ -29,18 +29,35 @@ import sdl "vendor:sdl3"
 AUDIO_RATE   :: 48000
 AUDIO_AHEAD  :: 0.03  // seconds of sound kept queued
 AUDIO_DEVICE_FRAMES :: "256" // per device buffer (~5 ms); SDL's default 1024 added ~60 ms of lag
-// How much later a sound is heard than a frame drawn at the same moment is
-// seen: device buffers (~6 x 5 ms) and the speaker path, minus the display's
-// own ~1-2 frames. The tone is synthesized this far ahead. Raise it if the
-// tone still trails the ball; lower it if it leads.
-AUDIO_SYNC :: 0.015
+// audio_sync: how much later a sound is heard than a frame drawn at the same
+// moment is seen. The tone is synthesized this far ahead, and explosions wait
+// this long after their sound starts before they appear.
+//
+// It depends on where the sound goes: about 0.15 s on Mark's Bluetooth
+// headphones (tuned by ear, 2026-12-05), much less on the phone's speaker.
+// On iOS the app measures it from the audio route (set_audio_latency) and
+// adds AUDIO_SYNC_TRIM; elsewhere it stays at AUDIO_SYNC_DEFAULT.
+AUDIO_SYNC_DEFAULT :: 0.03
+// Added to the measured latency. Raise it if sound still trails the picture;
+// lower it (it can go negative) if sound leads.
+AUDIO_SYNC_TRIM :: 0.0
+AUDIO_SYNC_MAX  :: 0.4 // ignore nonsense readings
+
+audio_sync: f32 = AUDIO_SYNC_DEFAULT
+
+// The platform layer calls this with the output route's latency in seconds
+// (speaker, wired, or Bluetooth). Returns the new sync value.
+set_audio_latency :: proc(seconds: f64) -> f32 {
+	audio_sync = clamp(f32(seconds) + AUDIO_SYNC_TRIM, 0, AUDIO_SYNC_MAX)
+	return audio_sync
+}
 AUDIO_CHUNK  :: 256   // samples synthesized per step
 MAX_VOICES   :: 12
 
 TONE_LOW     :: 330.0 // Hz at the bottom of the screen
 TONE_HIGH    :: 990.0 // Hz at the top
 TONE_WAVE    :: Tone_Wave.Square
-TONE_GAIN    :: 0.025 // quiet: a backing hum, not a lead; square waves are loud for their size
+TONE_GAIN    :: 0.015 // quiet: a backing hum, not a lead; square waves are loud for their size
 TONE_SWELL   :: 0.35  // extra loudness at a peak or trough
 TONE_LOWPASS :: 3500.0 // Hz; takes the fizz off the edges
 
@@ -168,7 +185,7 @@ audio_pump :: proc(a: ^Audio, s: ^State) {
 		if queued >= ahead do break
 		// This chunk will be heard after what's queued ahead of it plays,
 		// so synthesize the ball as it will be then.
-		t0 := s.time + f64(queued) / bytes_per_second + AUDIO_SYNC
+		t0 := s.time + f64(queued) / bytes_per_second + f64(audio_sync)
 		synth(a, src, t0, master)
 		sdl.PutAudioStreamData(a.stream, &a.buf[0], c.int(size_of(a.buf)))
 	}

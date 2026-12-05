@@ -38,6 +38,8 @@ App :: struct {
 	audio:      game.Audio, // before `game`: after it, the name means the field
 	game:       game.State,
 	prefs_path: cstring, // settings file in the app's private folder
+	next_latency_check: u64, // ns
+	last_latency:       f64, // s
 }
 
 app_init :: proc "c" (appstate: ^rawptr, argc: c.int, argv: [^]cstring) -> sdl.AppResult {
@@ -112,6 +114,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 
 	game.update(&app.game, dt)
 	game.draw(&app.game, app.renderer)
+	update_audio_latency(app, now)
 	game.audio_pump(&app.audio, &app.game)
 	if app.game.settings_dirty do save_settings(app)
 	free_all(context.temp_allocator) // HUD text is formatted into temp memory

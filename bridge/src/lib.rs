@@ -15,9 +15,10 @@ mod module_bindings;
 use std::collections::VecDeque;
 use std::ffi::{CStr, c_char};
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use module_bindings::*;
-use spacetimedb_sdk::{DbContext, Identity, Table};
+use spacetimedb_sdk::{DbContext, Identity, SubscriptionHandle as _, Table, TableWithPrimaryKey, Timestamp};
 
 pub const SF_NONE: i32 = 0;
 /// Connected. `text` is unused; read the token with `sf_token` to save it.
@@ -34,6 +35,8 @@ pub const SF_DAILY_ERROR: i32 = 5;
 pub const SF_RUN_SAVED: i32 = 6;
 /// The server turned the run down. `text` says why.
 pub const SF_RUN_REJECTED: i32 = 7;
+/// A lobby call failed (bad code, race full, ...). `text` says why.
+pub const SF_LOBBY_ERROR: i32 = 8;
 
 pub const SF_TEXT: usize = 128;
 pub const SF_NAME: usize = 24;
@@ -91,6 +94,12 @@ struct Shared {
     token: String,
     /// The day whose runs we're subscribed to.
     day: Option<u32>,
+    /// The lobby we're in, and the subscription to its rows.
+    lobby_id: Option<u64>,
+    lobby_sub: Option<SubscriptionHandle>,
+    /// The lobby row's `updated` as last seen, and when we saw it: countdowns
+    /// are timed from here so our clock needn't match the server's.
+    lobby_seen: Option<(Timestamp, Instant)>,
 }
 
 struct Bridge {
@@ -143,8 +152,13 @@ pub unsafe extern "C" fn sf_connect(uri: *const c_char, database: *const c_char,
             }
             // Small, always-needed tables. A day's runs come later, once we
             // know which day it is (see sf_start_daily).
-            conn.subscription_builder()
-                .subscribe(["SELECT * FROM daily_race", "SELECT * FROM player"]);
+            // Our own lobby seat, wherever it is; the lobby itself follows
+            // (see follow_lobby).
+            conn.subscription_builder().subscribe([
+                "SELECT * FROM daily_race",
+                "SELECT * FROM player",
+                "SELECT * FROM lobby_member WHERE identity = :sender",
+            ]);
             push(&shared, SfEvent::new(SF_CONNECTED));
         }
     };
@@ -178,6 +192,7 @@ pub unsafe extern "C" fn sf_connect(uri: *const c_char, database: *const c_char,
             return 0;
         }
     };
+    watch_lobby(&conn, &shared);
     conn.run_threaded();
     *lock(&BRIDGE) = Some(Bridge { conn, shared, ghosts: vec![] });
     1
@@ -401,4 +416,248 @@ pub unsafe extern "C" fn sf_ghost(i: usize, info: *mut SfRun, path: *mut u8, cap
         }
     }
     1
+}
+
+// ---------------------------------------------------------------------------
+// Live races
+// ---------------------------------------------------------------------------
+
+/// Lobby states, as in server/spacetimedb/src/lobby.rs.
+pub const SF_WAITING: i32 = 0;
+pub const SF_COUNTDOWN: i32 = 1;
+pub const SF_RACING: i32 = 2;
+pub const SF_FINISHED: i32 = 3;
+
+/// The lobby you're in.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SfLobby {
+    pub id: u64,
+    /// Minefield seed of the current (or last) race.
+    pub seed: u64,
+    /// Goes up by one each race, so a rematch is easy to spot.
+    pub race: u32,
+    /// SF_WAITING, SF_COUNTDOWN, SF_RACING or SF_FINISHED.
+    pub state: i32,
+    /// Seconds until the countdown ends, or -1.
+    pub countdown: f32,
+    /// Seconds until the race starts anyway, or -1.
+    pub auto_start: f32,
+    pub members: u32,
+    pub public: u8,
+    /// Four letters and a NUL.
+    pub code: [u8; 8],
+}
+
+/// One player in your lobby.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SfMember {
+    pub name: [u8; SF_NAME],
+    pub distance: f32,
+    pub score: u32,
+    pub color: u8,
+    pub me: u8,
+    pub ready: u8,
+    pub alive: u8,
+    /// Ball height, 0 = top, 255 = bottom.
+    pub y: u8,
+    pub _pad: [u8; 3],
+}
+
+/// Keeps a subscription to whichever lobby our own seat says we're in.
+fn watch_lobby(conn: &DbConnection, shared: &Arc<Mutex<Shared>>) {
+    let on_seat = {
+        let shared = shared.clone();
+        move |ctx: &EventContext, row: &LobbyMember| {
+            if Some(row.identity) == lock(&shared).identity {
+                follow_lobby(ctx, &shared, Some(row.lobby_id));
+            }
+        }
+    };
+    let on_insert = on_seat.clone();
+    conn.db.lobby_member().on_insert(move |ctx, row| on_insert(ctx, row));
+    let on_update = on_seat;
+    conn.db.lobby_member().on_update(move |ctx, _, row| on_update(ctx, row));
+    let shared = shared.clone();
+    conn.db.lobby_member().on_delete(move |ctx, row| {
+        let mine = Some(row.identity) == lock(&shared).identity;
+        // A move between lobbies can show up as delete + insert; only let go
+        // if the seat really is gone.
+        if mine && ctx.db.lobby_member().identity().find(&row.identity).is_none() {
+            follow_lobby(ctx, &shared, None);
+        }
+    });
+}
+
+fn follow_lobby(ctx: &impl RemoteDbContext, shared: &Arc<Mutex<Shared>>, lobby_id: Option<u64>) {
+    let old = {
+        let mut s = lock(shared);
+        if s.lobby_id == lobby_id {
+            return;
+        }
+        s.lobby_id = lobby_id;
+        s.lobby_seen = None;
+        s.lobby_sub.take()
+    };
+    if let Some(sub) = old {
+        let _ = sub.unsubscribe();
+    }
+    if let Some(id) = lobby_id {
+        let shared2 = shared.clone();
+        let sub = ctx
+            .subscription_builder()
+            .on_error(move |_, e| push(&shared2, SfEvent::with_text(SF_LOBBY_ERROR, &e.to_string())))
+            .subscribe([
+                format!("SELECT * FROM lobby WHERE id = {id}"),
+                format!("SELECT * FROM lobby_member WHERE lobby_id = {id}"),
+            ]);
+        lock(shared).lobby_sub = Some(sub);
+    }
+}
+
+/// Runs a lobby reducer call and turns a failure into SF_LOBBY_ERROR.
+fn lobby_call(
+    send: impl FnOnce(&DbConnection, Box<dyn FnOnce(Result<Result<(), String>, spacetimedb_sdk::Error>) + Send>) -> spacetimedb_sdk::Result<()>,
+) -> i32 {
+    let guard = lock(&BRIDGE);
+    let Some(b) = guard.as_ref() else { return 0 };
+    let shared = b.shared.clone();
+    let done = Box::new(move |result: Result<Result<(), String>, spacetimedb_sdk::Error>| match result {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => push(&shared, SfEvent::with_text(SF_LOBBY_ERROR, &e)),
+        Err(e) => push(&shared, SfEvent::with_text(SF_LOBBY_ERROR, &e.to_string())),
+    });
+    send(&b.conn, done).is_ok() as i32
+}
+
+/// Joins the fullest open lobby, or opens one.
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_quick_race() -> i32 {
+    lobby_call(|c, done| c.reducers.quick_race_then(move |_, r| done(r.map_err(Into::into))))
+}
+
+/// Opens a lobby only reachable by its code.
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_create_private() -> i32 {
+    lobby_call(|c, done| c.reducers.create_private_then(move |_, r| done(r.map_err(Into::into))))
+}
+
+/// Joins a friend's lobby by its four letters.
+///
+/// # Safety
+/// `code` must be a NUL-terminated string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_join_code(code: *const c_char) -> i32 {
+    let Some(code) = (unsafe { str_arg(code) }) else { return 0 };
+    let code = code.to_owned();
+    lobby_call(|c, done| c.reducers.join_code_then(code, move |_, r| done(r.map_err(Into::into))))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_leave_lobby() -> i32 {
+    lobby_call(|c, done| c.reducers.leave_lobby_then(move |_, r| done(r.map_err(Into::into))))
+}
+
+/// Votes (1) or unvotes (0) to start.
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_set_ready(ready: i32) -> i32 {
+    lobby_call(|c, done| c.reducers.set_ready_then(ready != 0, move |_, r| done(r.map_err(Into::into))))
+}
+
+/// After a race: back to the lobby for another, voting to start.
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_rematch() -> i32 {
+    lobby_call(|c, done| c.reducers.rematch_then(move |_, r| done(r.map_err(Into::into))))
+}
+
+/// Live progress. Call a few times a second while racing, and once with
+/// `alive` 0 on exploding.
+#[unsafe(no_mangle)]
+pub extern "C" fn sf_report(race: u32, distance: f32, y: u8, alive: i32, score: u32) -> i32 {
+    lobby_call(|c, done| {
+        c.reducers.report_then(race, distance, y, alive != 0, score, move |_, r| done(r.map_err(Into::into)))
+    })
+}
+
+fn secs_between(from: Timestamp, to: Timestamp) -> f32 {
+    (to.to_micros_since_unix_epoch() - from.to_micros_since_unix_epoch()) as f32 / 1e6
+}
+
+/// Copies the lobby you're in to `out`. Returns 0 if you're in none, or it
+/// hasn't arrived yet.
+///
+/// # Safety
+/// `out` must point to a writable SfLobby.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_lobby(out: *mut SfLobby) -> i32 {
+    let guard = lock(&BRIDGE);
+    let Some(b) = guard.as_ref() else { return 0 };
+    let mut s = lock(&b.shared);
+    let Some(id) = s.lobby_id else { return 0 };
+    let Some(l) = b.conn.db.lobby().id().find(&id) else { return 0 };
+    let since = match s.lobby_seen {
+        Some((updated, at)) if updated == l.updated => at.elapsed().as_secs_f32(),
+        _ => {
+            s.lobby_seen = Some((l.updated, Instant::now()));
+            0.0
+        }
+    };
+    let left = |end: Option<Timestamp>| end.map_or(-1.0, |e| (secs_between(l.updated, e) - since).max(0.0));
+    let mut code = [0u8; 8];
+    put_str(&mut code, &l.code);
+    let lobby = SfLobby {
+        id,
+        seed: l.seed,
+        race: l.race,
+        state: l.state as i32,
+        countdown: left(l.countdown_end),
+        auto_start: left(l.auto_start),
+        members: b.conn.db.lobby_member().iter().filter(|m| m.lobby_id == id).count() as u32,
+        public: l.public as u8,
+        code,
+    };
+    if out.is_null() {
+        return 0;
+    }
+    unsafe { *out = lobby };
+    1
+}
+
+/// Fills `out` with up to `max` players in your lobby, in the order they
+/// joined. Returns how many it wrote.
+///
+/// # Safety
+/// `out` must have room for `max` SfMembers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn sf_members(out: *mut SfMember, max: usize) -> usize {
+    let guard = lock(&BRIDGE);
+    let Some(b) = guard.as_ref() else { return 0 };
+    let (me, id) = {
+        let s = lock(&b.shared);
+        (s.identity, s.lobby_id)
+    };
+    let Some(id) = id else { return 0 };
+    let mut all: Vec<LobbyMember> = b.conn.db.lobby_member().iter().filter(|m| m.lobby_id == id).collect();
+    all.sort_by_key(|m| m.joined);
+    let n = all.len().min(max);
+    for (i, m) in all.iter().take(n).enumerate() {
+        let mut sf = SfMember {
+            name: [0; SF_NAME],
+            distance: m.distance,
+            score: m.score,
+            color: 0,
+            me: (Some(m.identity) == me) as u8,
+            ready: m.ready as u8,
+            alive: m.alive as u8,
+            y: m.y,
+            _pad: [0; 3],
+        };
+        if let Some(p) = b.conn.db.player().identity().find(&m.identity) {
+            put_str(&mut sf.name, &p.name);
+            sf.color = p.color;
+        }
+        unsafe { *out.add(i) = sf };
+    }
+    n
 }

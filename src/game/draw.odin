@@ -111,6 +111,7 @@ draw :: proc(s: ^State, r: ^sdl.Renderer) {
 	draw_mines(s, r, fw, fh, ox, oy)
 	draw_pickups(s, r, fw, fh, ox, oy)
 	draw_ghosts(s, r, fw, fh, ox, oy)
+	draw_racers(s, r, fw, fh, ox, oy)
 	draw_explosions(s, r, fw, fh, ox, oy)
 
 	// The sineball, glowing briefly at each peak and trough so you can read
@@ -281,10 +282,13 @@ draw_hud :: proc(s: ^State, r: ^sdl.Renderer, fw, fh: f32) {
 
 	switch s.phase {
 	case .Ready:
-		if s.settings.best > 0 {
+		if s.settings.best > 0 && s.screen == .Main {
 			text(r, sx + margin, sy + margin, small, fmt.tprintf("BEST %d", s.settings.best), SKY_BLUE)
 		}
-		draw_menu(s, r, fw, fh, mid, small, line)
+		switch s.screen {
+		case .Main: draw_menu(s, r, fw, fh, mid, small, line)
+		case .Race_Menu, .Code_Entry, .Lobby: draw_race_pages(s, r, fw, fh, big, mid, small, line)
+		}
 
 	case .Playing:
 		// Score, top-left: the right thumb steers, so the left side stays
@@ -295,6 +299,10 @@ draw_hud :: proc(s: ^State, r: ^sdl.Renderer, fw, fh: f32) {
 			place, field := daily_place(s)
 			text(r, sx + margin, sy + margin + base * line * 1.6, small,
 				fmt.tprintf("%s OF %d", ordinal(place), field), SKY_BLUE)
+		}
+		if s.mode == .Race && s.lobby.count > 0 {
+			text(r, sx + margin, sy + margin + base * line * 1.6, small,
+				fmt.tprintf("%d OF %d LEFT", racers_alive(s), s.lobby.count), SKY_BLUE)
 		}
 
 	case .Dead:
@@ -330,24 +338,27 @@ draw_daily_results :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, cx, y0, mid, sma
 		}
 	}
 
-	if s.dead_time >= RESTART_DELAY {
-		blink := 0.55 + 0.45 * math.sin(f32(s.fx_time) * 5)
-		centered(r, cx, fh * 0.72, mid, "TAP TO RETRY", WHITE, blink * appear)
-	}
-	draw_back_button(s, r, fw, fh, mid, line, appear)
+	draw_end_buttons(s, r, fw, fh, mid, line, appear, "RETRY")
 }
 
-draw_back_button :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, mid, line, appear: f32) {
+// RETRY (or REMATCH) and MENU, once a tap can't be a stray one from the hit.
+draw_end_buttons :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, mid, line, appear: f32, retry: string) {
 	if s.dead_time < RESTART_DELAY do return
 	border := max(math.round(min(fw, fh) * 0.005), 2)
+	shown := shown_buttons(s)
+	if .Retry in shown {
+		breathe := 0.5 + 0.5 * math.sin(f32(s.fx_time) * 3)
+		b := menu_button_rect(s, .Retry)
+		draw_button(r, b, fw, fh, border, WHITE, (0.06 + 0.06 * breathe) * appear, (0.75 + 0.25 * breathe) * appear, 0)
+		button_label(r, b, fw, fh, mid, line, retry, WHITE, appear, 0)
+	}
 	b := menu_button_rect(s, .Back)
 	draw_button(r, b, fw, fh, border, WHITE, 0.04 * appear, 0.5 * appear, 0)
 	button_label(r, b, fw, fh, mid, line, "MENU", WHITE, 0.8 * appear, 0)
 }
 
 // The start screen: SOLO breathes gently to invite a tap; DAILY RACE says
-// when it's connecting or offline; RACE is dim, and shakes and lights up
-// COMING SOON when tapped.
+// when it's connecting or offline; RACE opens the race pages (draw_race.odin).
 draw_menu :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, mid, small, line: f32) {
 	border := max(math.round(min(fw, fh) * 0.006), 2)
 	breathe := 0.5 + 0.5 * math.sin(f32(s.fx_time) * 3)
@@ -371,14 +382,10 @@ draw_menu :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, mid, small, line: f32) {
 	button_label(r, daily, fw, fh, mid, line, label, col, alpha, 0)
 
 	race := menu_button_rect(s, .Race)
-	n := s.race_nudge
-	shake := n * n * math.sin(f32(s.fx_time) * 60) * border * 3
-	draw_button(r, race, fw, fh, border, SKY_BLUE, 0.03, 0.3 + 0.5 * n, shake)
-	button_label(r, race, fw, fh, mid, line, "RACE", SKY_BLUE, 0.4 + 0.6 * n, shake)
+	draw_button(r, race, fw, fh, border, SKY_BLUE, 0.06, 0.8, 0)
+	button_label(r, race, fw, fh, mid, line, "RACE", SKY_BLUE, 1, 0)
 
-	soon_y := race[3] * fh + small * line * 0.8
-	centered(r, fw / 2, soon_y, small, "COMING SOON", SKY_BLUE, 0.45 + 0.55 * n)
-	centered(r, fw / 2, soon_y + small * line * 2, small, "DRAG TO STEER", WHITE, 0.4)
+	centered(r, fw / 2, race[3] * fh + small * line * 1.2, small, "DRAG TO STEER", WHITE, 0.4)
 }
 
 // Other players' runs: translucent balls at your x, at the height they were
@@ -481,6 +488,10 @@ draw_game_over :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, cx, big, mid, small,
 	sdl.RenderFillRect(r, nil)
 
 	y := title_y
+	if s.mode == .Race {
+		draw_race_results(s, r, fw, fh, cx, y, big, mid, small, line, appear)
+		return
+	}
 	centered(r, cx, y, big, "GAME OVER", RED, appear)
 	y += fit("GAME OVER", big, fw) * line * 1.8
 	if s.mode == .Daily {
@@ -508,11 +519,7 @@ draw_game_over :: proc(s: ^State, r: ^sdl.Renderer, fw, fh, cx, big, mid, small,
 		centered(r, cx, y, small, fmt.tprintf("BEST %d", s.settings.best), SKY_BLUE, appear * 0.8)
 	}
 
-	if t >= RESTART_DELAY {
-		blink := 0.55 + 0.45 * math.sin(f32(s.fx_time) * 5)
-		centered(r, cx, fh * 0.64, mid, "TAP TO RETRY", WHITE, blink * appear)
-	}
-	draw_back_button(s, r, fw, fh, mid, line, appear)
+	draw_end_buttons(s, r, fw, fh, mid, line, appear, "RETRY")
 }
 
 quad :: proc(r: ^sdl.Renderer, p0, p1, p2, p3: [2]f32, col: sdl.FColor) {

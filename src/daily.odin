@@ -2,8 +2,8 @@
 Daily Race glue: carries the game's network requests to the bridge and the
 bridge's events back into the game, once a frame from app_iterate.
 
-The game connects only when someone taps DAILY RACE, so solo players never
-touch the network. The identity token is saved in the prefs folder, so a
+The game connects only when someone taps DAILY RACE or picks a live race, so
+solo players never touch the network. Live races are in race.odin. The identity token is saved in the prefs folder, so a
 phone stays the same player (and keeps its generated name) across launches.
 
 Point it at a local server with
@@ -78,6 +78,7 @@ net_pump :: proc(app: ^App) {
 			n.want_daily = false
 			if s.daily_wait > 0 do game.daily_failed(s)
 			if s.submit_state == .Sending do s.submit_state = .Failed
+			if s.race_wait > 0 do game.race_failed(s, "OFFLINE")
 		case .Daily_Ready:
 			load_ghosts(s, e.day)
 			if s.daily_wait > 0 do game.begin_daily(s, e.day, e.seed)
@@ -90,8 +91,12 @@ net_pump :: proc(app: ^App) {
 		case .Run_Rejected:
 			log.warnf("net: run rejected: %s", text)
 			s.submit_state = .Failed
+		case .Lobby_Error:
+			race_error(app, text)
 		}
 	}
+
+	race_pump(app)
 }
 
 net_connect :: proc(app: ^App) {

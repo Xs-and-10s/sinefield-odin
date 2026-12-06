@@ -20,15 +20,19 @@ constants (amplitude, frequency, lerp speed, `SHOW_CENTER`) are at the top of
 | `src/game/pickups.odin`      | +5 bonuses and shields.                                                 |
 | `src/game/audio.odin`        | Procedural sound: explosion sample, ball tone, main-thread mixer.       |
 | `src/game/ghosts.odin`       | Daily Race: recording your path, replaying other players' ghosts.       |
+| `src/game/race.odin`         | Live races: race menu, code keypad, lobby, other racers, reports.      |
+| `src/game/draw_race.odin`    | Drawing the race pages, other racers and race results.                  |
 | `src/daily.odin`             | Daily Race glue: game requests to the network bridge and back.          |
+| `src/race.odin`              | Live race glue: lobby requests, progress reports, lobby snapshot.       |
 | `src/net/`                   | Odin bindings for the Rust bridge (`sf_*` C functions).                 |
 | `bridge/`                    | Rust static library: SpacetimeDB client SDK behind a small C interface. |
-| `server/spacetimedb/`        | SpacetimeDB module (Rust): Daily Race seed, runs, ghosts, leaderboard.  |
+| `server/spacetimedb/`        | SpacetimeDB module (Rust): Daily Race, and live lobbies (`lobby.rs`).   |
 | `reference/`                 | Mark's earlier Bevy game and tick-based server, kept for reference only. |
 | `src/game/drums.odin`        | The procedural taiko-feel drum track that builds with the difficulty.   |
 | `tools/audio_preview/`       | Renders a fast-forwarded run's audio to WAV, no device needed.          |
 | `tests/sim/`                 | Headless simulation tests: fairness and chain-reaction frequency.       |
 | `tests/net_e2e/`             | End-to-end Daily Race test against a real server (`scripts/test_net_local.sh`). |
+| `tests/race_e2e/`            | End-to-end live race test, three players at once (same script).        |
 | `ios/project.yml`            | XcodeGen spec for the iOS app target.                                   |
 | `ios/main.c`                 | Three-line C `main` that calls into the Odin library.                   |
 | `scripts/run_desktop.sh`     | Build and run on macOS/Linux.                                           |
@@ -97,14 +101,16 @@ If none is found it stops with a message saying what to install.
 
 ## Gameplay and tuning
 
-The game opens on a start screen with the ball already bobbing and two
+The game opens on a start screen with the ball already bobbing and three
 buttons: SOLO starts a run (the tap doesn't steer; a finger only steers once
-it drags), and RACE is dimmed with "COMING SOON" for now. A finger anywhere
-else steers the ball, just to play with it. The sineball navigates
+it drags), DAILY RACE races today's ghosts, and RACE opens live races. A
+finger anywhere else steers the ball, just to play with it. The sineball navigates
 through the minefield: it stays at a fixed x (`BALL_X`) and mines scroll in
 from the right. Each mine passed is a point. Touch one and both explode; any
 mine the blast reaches explodes too, and each chained mine adds a bonus point.
-BOOM gives way to GAME OVER; tap to retry.
+BOOM gives way to GAME OVER with two buttons, RETRY and MENU (REMATCH and
+MENU in a live race). Taps anywhere else do nothing, and the buttons only
+appear after `RESTART_DELAY` so the finger that hit the mine can't restart.
 
 Many mines are aimed at the ball's current height (when the lane allows), so
 standing still doesn't work. The ball glows at each peak and trough of its
@@ -148,7 +154,9 @@ A bot that does nothing must die quickly (median under 12 s). A bot that follows
 portrait, landscape and iPad shapes and must never die. A second test dies on
 purpose at different times and prints how often chains happen. Others check
 that a seed makes the identical field at a steady 60 Hz and at a ragged
-30-120 Hz with hitches, and that SOLO starts while RACE doesn't. The drum
+30-120 Hz with hitches, that the menu and game-over buttons do what they say
+and never overlap, and that a live race flows from code entry through
+voting, racing, results and a rematch. The drum
 tests check that a rewind replays identical samples, that the drums are
 silent outside a run, leave the shared random generator alone, duck, and stay
 at least 30 dB down in the tone's band. SDL3 has to be
@@ -171,11 +179,38 @@ credit while nobody plays. A run costs two reducer calls (`start_daily`,
 `submit_run`). It checks that a run isn't faster than top speed allows since
 `start_daily`, and keeps 7 days of runs.
 
+## Live races
+
+RACE opens three choices: QUICK RACE (joins the fullest open lobby, or opens
+one), PRIVATE RACE (a lobby only its four-letter code reaches) and JOIN WITH
+CODE (an on-screen keypad; codes skip I and O). Every lobby shows its code,
+so friends can join a Quick Race too. 2 to 6 players.
+
+Starting, with no host: tap VOTE TO START. More than half the lobby voting
+starts a 5 s countdown; everyone voting makes it 3 s; losing the majority
+cancels it. Once two players are in, a 45 s clock runs, and when it ends the
+race starts on a 3 s countdown whoever voted.
+
+Racing: everyone plays the same seed on their own phone and reports
+distance, height, alive and score 4 times a second (`REPORT_INTERVAL`).
+Everyone alive is at the same distance, so the others are drawn at the
+ball's x at the height they last reported, in their colors; one that
+explodes is left behind as a ring. The HUD shows how many are left. When
+everyone is out the race is over: farthest wins, and REMATCH puts the whole
+lobby back to voting.
+
+Cost: the only timers are one-shot rows (countdown, 45 s auto start, a 20
+minute race timeout) that exist while a lobby has two or more players; each
+fires once and checks it is still wanted. Empty lobbies are deleted at once,
+so nothing runs while nobody plays. The main cost is reports: a 6-player,
+90-second race is about 2,200 reducer calls, so Maincloud Free's ~3M a month
+covers roughly 1,400 such races.
+
 **Test locally** (no Maincloud involved):
 
 ```sh
 spacetime start                 # in another terminal
-scripts/test_net_local.sh       # publishes to the local server, plays two players
+scripts/test_net_local.sh       # publishes locally; two Daily Race players, then three live racers (~1 min)
 ```
 
 **Publish to Maincloud** (from your Mac, signed in with your new account):
@@ -236,9 +271,10 @@ your shell `PATH`. If the build says odin isn't found, create
 
 ## Verified so far
 
-- Daily Race: the module, the bridge and the Odin bindings ran end to end
-  against a local SpacetimeDB 2.17.0 server on Linux (two players, ghosts,
-  board, rejected runs). Not yet built for iOS or published to Maincloud.
+- Daily Race: runs on an iPhone against Maincloud (2026-12-05).
+- Live races: the module, the bridge and the Odin bindings ran end to end
+  against a local SpacetimeDB 2.17.0 server on Linux with three players at
+  once. Not yet played on phones.
 
 - 2026-12-05: builds and runs on an iPhone from Xcode.
 - The game logic compiles with `odin check src -vet -strict-style` and for

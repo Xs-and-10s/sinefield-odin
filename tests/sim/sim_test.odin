@@ -210,10 +210,10 @@ start_screen_buttons :: proc(t: ^testing.T) {
 		game.update(s, DT)
 
 		race := game.menu_button_rect(s, .Race)
-		game.touch_down(s, 1, (race[0] + race[2]) / 2, (race[1] + race[3]) / 2)
-		game.touch_up(s, 1)
-		testing.expect(t, s.phase == .Ready, "RACE must not start a game yet")
-		testing.expect(t, s.race_nudge > 0, "RACE should say coming soon")
+		tap(s, race)
+		testing.expect(t, s.phase == .Ready && s.screen == .Race_Menu, "RACE should open the race menu")
+		tap(s, game.menu_button_rect(s, .Race_Back))
+		testing.expect(t, s.screen == .Main, "BACK should return to the start screen")
 
 		game.touch_down(s, 2, 0.5, 0.2) // empty space: steers, doesn't start
 		game.touch_up(s, 2)
@@ -224,6 +224,136 @@ start_screen_buttons :: proc(t: ^testing.T) {
 		game.touch_down(s, 3, (solo[0] + solo[2]) / 2, (solo[1] + solo[3]) / 2)
 		testing.expect(t, s.phase == .Playing, "SOLO should start the game")
 	}
+}
+
+tap :: proc(s: ^game.State, rect: [4]f32) {
+	game.touch_down(s, 99, (rect[0] + rect[2]) / 2, (rect[1] + rect[3]) / 2)
+	game.touch_up(s, 99)
+}
+
+die :: proc(s: ^game.State) {
+	for _ in 0 ..< 60 * 60 {
+		game.update(s, DT)
+		if s.phase == .Dead do break
+	}
+}
+
+@(test)
+game_over_buttons :: proc(t: ^testing.T) {
+	s := new(game.State)
+	defer free(s)
+	s.aspect = 393.0 / 852.0
+	game.update(s, DT)
+	tap(s, game.menu_button_rect(s, .Solo))
+	game.touch_up(s, 3)
+	die(s)
+	testing.expect(t, s.phase == .Dead, "standing still should die")
+
+	retry := game.menu_button_rect(s, .Retry)
+	tap(s, retry)
+	testing.expect(t, s.phase == .Dead, "RETRY must not work the instant you die")
+	for s.dead_time < game.RESTART_DELAY do game.update(s, DT)
+	game.touch_down(s, 5, 0.5, 0.2)
+	game.touch_up(s, 5)
+	testing.expect(t, s.phase == .Dead, "a tap away from the buttons must not restart")
+	back := game.menu_button_rect(s, .Back)
+	testing.expect(t, retry[3] < back[1], "RETRY should sit above MENU")
+	tap(s, retry)
+	testing.expect(t, s.phase == .Playing, "RETRY should start a new run")
+
+	die(s)
+	for s.dead_time < game.RESTART_DELAY do game.update(s, DT)
+	tap(s, back)
+	testing.expect(t, s.phase == .Ready && s.screen == .Main, "MENU should go to the start screen")
+}
+
+racer :: proc(name: string, me, ready, alive: bool, distance: f32 = 0) -> (r: game.Racer) {
+	r.name_len = copy(r.name[:], name)
+	r.me, r.ready, r.alive, r.distance, r.y = me, ready, alive, distance, 0.5
+	return
+}
+
+@(test)
+live_race_flow :: proc(t: ^testing.T) {
+	s := new(game.State)
+	defer free(s)
+	s.aspect = 393.0 / 852.0
+	game.update(s, DT)
+
+	// Join a friend by code.
+	tap(s, game.menu_button_rect(s, .Race))
+	tap(s, game.menu_button_rect(s, .Join_Code))
+	testing.expect(t, s.screen == .Code_Entry, "JOIN WITH CODE should show the keypad")
+	for k in ([?]int{0, 1, game.KEY_COUNT - 1, 1, 2, 3}) do tap(s, game.key_rect(s, k)) // A B DEL B C D
+	testing.expect(t, s.race_request == .Join && string(s.code_entry[:]) == "ABCD", "four letters should ask to join ABCD")
+	testing.expect(t, s.screen == .Lobby && s.mode == .Race, "should wait in the lobby")
+	s.race_request = .None
+
+	// The server puts us in a lobby with one other player.
+	v: game.Lobby_View
+	v.joined, v.state, v.count = true, .Waiting, 2
+	v.racers[0] = racer("Teal Comet", false, true, false)
+	v.racers[1] = racer("Crimson Nova", true, false, false)
+	game.set_lobby(s, v)
+	game.update(s, DT)
+	tap(s, game.menu_button_rect(s, .Vote))
+	testing.expect(t, s.race_request == .Vote, "VOTE TO START should vote")
+	s.race_request = .None
+
+	// The race starts.
+	v.state, v.race, v.seed = .Racing, 1, 77
+	v.racers[0].alive, v.racers[1].alive = true, true
+	game.set_lobby(s, v)
+	game.update(s, DT)
+	testing.expect(t, s.phase == .Playing && s.seed == 77, "racing should start the run on the lobby's seed")
+	reports := 0
+	for _ in 0 ..< 60 {
+		game.update(s, DT)
+		if s.report_pending {
+			reports += 1
+			s.report_pending = false
+		}
+	}
+	testing.expectf(t, reports >= 3 && reports <= 5, "%d reports in a second, expected about 4", reports)
+
+	// We die first: no rematch until the other one is out.
+	die(s)
+	testing.expect(t, s.report_pending, "dying should send a last report")
+	for s.dead_time < game.RESTART_DELAY do game.update(s, DT)
+	testing.expect(t, .Retry not_in game.shown_buttons(s), "no REMATCH while someone is still racing")
+	place, field := game.race_place(s)
+	testing.expect(t, place == 2 && field == 2, "the one still racing is ahead")
+
+	v.state = .Finished
+	v.racers[0].alive, v.racers[0].distance = false, s.run_distance + 1
+	v.racers[1].alive = false
+	game.set_lobby(s, v)
+	game.update(s, DT)
+	tap(s, game.menu_button_rect(s, .Retry))
+	testing.expect(t, s.race_request == .Rematch, "REMATCH should ask for one")
+	s.race_request = .None
+
+	// The lobby comes back: so do we.
+	v.state = .Waiting
+	game.set_lobby(s, v)
+	game.update(s, DT)
+	testing.expect(t, s.phase == .Ready && s.screen == .Lobby, "a rematch should go back to the lobby")
+
+	// A second race starts straight from the lobby.
+	v.state, v.race, v.seed = .Racing, 2, 78
+	v.racers[0].alive, v.racers[1].alive = true, true
+	game.set_lobby(s, v)
+	game.update(s, DT)
+	testing.expect(t, s.phase == .Playing && s.seed == 78 && s.race_no == 2, "the rematch should start")
+
+	// Server trouble while finding a race goes back to the race menu.
+	game.back_to_menu(s)
+	game.set_lobby(s, {})
+	tap(s, game.menu_button_rect(s, .Race))
+	tap(s, game.menu_button_rect(s, .Quick))
+	testing.expect(t, s.race_request == .Quick, "QUICK RACE should ask for one")
+	game.race_failed(s, "no race with that code")
+	testing.expect(t, s.screen == .Race_Menu && s.race_error_t > 0, "an error should show on the race menu")
 }
 
 // Plays a lane-following bot for `seconds` on a seed and returns its path.
@@ -307,4 +437,38 @@ daily_race_flow :: proc(t: ^testing.T) {
 	game.request_daily(s)
 	for _ in 0 ..< int(game.NET_TIMEOUT * 60) + 5 do game.update(s, DT)
 	testing.expect(t, s.daily_wait == 0 && s.offline > 0, "a silent server should show OFFLINE")
+}
+
+@(test)
+buttons_never_overlap :: proc(t: ^testing.T) {
+	overlap :: proc(a, b: [4]f32) -> bool {
+		return a[0] < b[2] && b[0] < a[2] && a[1] < b[3] && b[1] < a[3]
+	}
+	for aspect in ([?]f32{393.0 / 852.0, 3.0 / 4.0, 852.0 / 393.0}) {
+		s := new(game.State)
+		defer free(s)
+		s.aspect = aspect
+		for b0 in game.Menu_Button {
+			for b1 in game.Menu_Button {
+				if b0 >= b1 || b0 == .None do continue
+				// Buttons that never share a screen may overlap.
+				same := [?]bit_set[game.Menu_Button]{
+					{.Solo, .Daily, .Race},
+					{.Quick, .Private, .Join_Code, .Race_Back},
+					{.Vote, .Leave},
+					{.Retry, .Back},
+				}
+				for set in same {
+					if b0 in set && b1 in set {
+						testing.expectf(t, !overlap(game.menu_button_rect(s, b0), game.menu_button_rect(s, b1)),
+							"%v and %v overlap at aspect %.2f", b0, b1, aspect)
+					}
+				}
+			}
+		}
+		back := game.menu_button_rect(s, .Race_Back)
+		for k in 0 ..< game.KEY_COUNT {
+			testing.expectf(t, !overlap(game.key_rect(s, k), back), "key %d overlaps BACK at aspect %.2f", k, aspect)
+		}
+	}
 }

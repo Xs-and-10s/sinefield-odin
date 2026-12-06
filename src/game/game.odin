@@ -13,6 +13,7 @@ Files in this package:
 
 	game.odin       state, input, the per-frame update
 	ghosts.odin     Daily Race: recording your path, replaying other players'
+	race.odin       live races: lobby screens, other racers, progress reports
 	minefield.odin  difficulty ramp, fair mine spawning, scoring, collisions
 	fx.odin         explosions, chain reactions, particles, shake, hit-stop
 	pickups.odin    +5 bonuses and shields
@@ -67,6 +68,7 @@ Trail_Sample :: struct {
 Mode :: enum {
 	Solo,
 	Daily, // today's shared seed, racing other players' ghosts
+	Race,  // a live lobby (race.odin)
 }
 
 // What the game wants from the network. The app reads this each frame, acts,
@@ -118,7 +120,6 @@ State :: struct {
 	settings:       Settings,
 	settings_dirty: bool, // the app saves and clears this
 	mute_button:    [4]f32, // x0, y0, x1, y1 in 0..1, set by draw
-	race_nudge:     f32,    // 1 right after RACE is tapped, fading to 0: "coming soon"
 
 	mode:         Mode,
 	net_request:  Net_Request,
@@ -159,6 +160,7 @@ State :: struct {
 	using pickups: Pickups,
 	using background: Background,
 	using daily:   Daily,
+	using race:    Race,
 }
 
 Menu_Button :: enum {
@@ -166,7 +168,15 @@ Menu_Button :: enum {
 	Solo,
 	Daily,
 	Race,
-	Back, // the game-over card's MENU button
+	Back,  // the game-over card's MENU button
+	Retry, // the game-over card's RETRY (REMATCH in a live race)
+	// The race pages (race.odin).
+	Quick,
+	Private,
+	Join_Code,
+	Race_Back,
+	Vote,
+	Leave,
 }
 
 // A start-screen button's rectangle, x0, y0, x1, y1 in 0..1. Computed from
@@ -177,25 +187,44 @@ menu_button_rect :: proc(s: ^State, b: Menu_Button) -> [4]f32 {
 	w_h: f32 = portrait ? 0.62 * s.aspect : 0.45 // width in height units
 	h: f32 = portrait ? 0.07 : 0.11
 	cy: f32 = portrait ? 0.60 : 0.47
+	if b == .Quick || b == .Private || b == .Join_Code do cy = portrait ? 0.50 : 0.40 // clear of BACK
 	#partial switch b {
-	case .Daily: cy += h * 1.3
-	case .Race:  cy += h * 2.6
-	case .Back:
+	case .Daily, .Private:   cy += h * 1.3
+	case .Race, .Join_Code:  cy += h * 2.6
+	case .Back, .Race_Back, .Leave:
 		w_h *= 0.6
 		cy = portrait ? 0.80 : 0.86
+	case .Retry, .Vote:
+		cy = portrait ? 0.70 : 0.72
 	}
 	w := w_h / s.aspect
 	return {0.5 - w / 2, cy - h / 2, 0.5 + w / 2, cy + h / 2}
 }
 
-// The button under (x, y) among those on screen in this phase.
-menu_button_at :: proc(s: ^State, x, y: f32) -> Menu_Button {
-	shown: bit_set[Menu_Button]
+// The buttons on screen right now.
+shown_buttons :: proc(s: ^State) -> (shown: bit_set[Menu_Button]) {
 	switch s.phase {
-	case .Ready:   shown = {.Solo, .Daily, .Race}
-	case .Dead:    shown = {.Back}
+	case .Ready:
+		switch s.screen {
+		case .Main:       shown = {.Solo, .Daily, .Race}
+		case .Race_Menu:  shown = {.Quick, .Private, .Join_Code, .Race_Back}
+		case .Code_Entry: shown = {.Race_Back}
+		case .Lobby:
+			shown = {.Leave}
+			if s.lobby.joined && (s.lobby.state == .Waiting || s.lobby.state == .Countdown) do shown += {.Vote}
+		}
+	case .Dead:
+		if s.dead_time < RESTART_DELAY do break // a stray tap right after the hit does nothing
+		shown = {.Back}
+		if s.mode != .Race || s.lobby.state == .Finished do shown += {.Retry}
 	case .Playing: shown = {}
 	}
+	return
+}
+
+// The button under (x, y) among those on screen.
+menu_button_at :: proc(s: ^State, x, y: f32) -> Menu_Button {
+	shown := shown_buttons(s)
 	for b in shown {
 		r := menu_button_rect(s, b)
 		if r[2] > r[0] && x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3] do return b
@@ -214,9 +243,11 @@ touch_down :: proc(s: ^State, id: u64, x, y: f32) {
 		s.settings.muted = !s.settings.muted
 		s.settings_dirty = true
 		ui = true
+	} else if s.phase == .Ready && s.screen != .Main {
+		ui = race_touch(s, x, y)
 	} else if s.phase == .Ready {
-		// The start screen: SOLO starts, RACE isn't ready yet, and a finger
-		// anywhere else steers the bobbing ball, just to play with it.
+		// The start screen: SOLO starts, DAILY RACE and RACE ask the server,
+		// and a finger anywhere else steers the bobbing ball, just to play with it.
 		#partial switch menu_button_at(s, x, y) {
 		case .Solo:
 			if s.daily_wait == 0 {
@@ -228,21 +259,30 @@ touch_down :: proc(s: ^State, id: u64, x, y: f32) {
 			request_daily(s)
 			ui = true
 		case .Race:
-			s.race_nudge = 1
+			if s.daily_wait == 0 do s.screen = .Race_Menu
 			ui = true
 		}
-	} else if s.phase == .Dead && s.dead_time >= RESTART_DELAY {
-		if menu_button_at(s, x, y) == .Back {
+	} else if s.phase == .Dead {
+		// Only the buttons: RETRY (or REMATCH) and MENU.
+		#partial switch menu_button_at(s, x, y) {
+		case .Back:
+			if s.mode == .Race do race_ask(s, .Leave)
 			back_to_menu(s)
 			ui = true
-		} else if s.mode == .Daily {
-			restart(s)
-			request_daily(s)
-			ui = true
-		} else {
-			restart(s)
-			start_solo(s)
-			passive = true
+		case .Retry:
+			switch s.mode {
+			case .Race:
+				race_ask(s, .Rematch) // the lobby comes back; race_update follows it
+				ui = true
+			case .Daily:
+				restart(s)
+				request_daily(s)
+				ui = true
+			case .Solo:
+				restart(s)
+				start_solo(s)
+				passive = true
+			}
 		}
 	}
 	for &t in s.touches {
@@ -331,6 +371,8 @@ restart :: proc(s: ^State) {
 	s.ghosts, s.ghost_count = keep.ghosts, keep.ghost_count
 	s.board, s.board_count = keep.board, keep.board_count
 	s.board_rank, s.board_total = keep.board_rank, keep.board_total
+	// Live race: keep the lobby, and whatever we were asking for.
+	s.race = keep.race
 	init(s)
 }
 
@@ -347,6 +389,7 @@ back_to_menu :: proc(s: ^State) {
 	clear_ghosts(s)
 	restart(s)
 	s.mode = .Solo
+	s.screen = .Main
 	s.board_count, s.board_rank, s.board_total = 0, 0, 0
 }
 
@@ -413,7 +456,6 @@ play_sfx :: proc(s: ^State, kind: Sfx_Kind, gain: f32 = 1, rate: f32 = 1) {
 update :: proc(s: ^State, dt: f64) {
 	if !s.initialized do init(s)
 	s.fx_time += dt
-	s.race_nudge = max(s.race_nudge - f32(dt) * 1.5, 0)
 	s.offline = max(s.offline - f32(dt) * 0.5, 0)
 	if s.daily_wait > 0 {
 		s.daily_wait += f32(dt)
@@ -422,6 +464,7 @@ update :: proc(s: ^State, dt: f64) {
 	fx_update_realtime(s, f32(dt))
 
 	hand_in_run(s) // the ball can explode in fx_update_realtime, mid hit-stop
+	race_update(s, f32(dt))
 
 	// Hit-stop: the whole world freezes for a few frames on impact.
 	if s.hitstop > 0 {

@@ -199,8 +199,11 @@ when IS_IOS {
 		if engine == nil do return
 		// Haptics only: the game makes its own sound. Let iOS stop the engine
 		// while it's idle (saves power); rumble() starts it again.
-		(Msg_Set_Bool)(objc.msg_send)(engine, objc.sel("setPlaysHapticsOnly:"), true)
-		(Msg_Set_Bool)(objc.msg_send)(engine, objc.sel("setIsAutoShutdownEnabled:"), true)
+		// (Swift calls the second one isAutoShutdownEnabled; in Objective-C
+		// that's only the getter's name.) Check first: an unknown selector
+		// throws and kills the app.
+		set_bool_if_known(engine, "setPlaysHapticsOnly:", true)
+		set_bool_if_known(engine, "setAutoShutdownEnabled:", true)
 
 		h.death = make_rumble(DEATH_RUMBLE)
 		h.shield_break = make_rumble(SHIELD_BREAK_RUMBLE)
@@ -210,6 +213,16 @@ when IS_IOS {
 		}
 		h.engine = engine
 		log.info("haptics: Core Haptics rumble ready")
+	}
+
+	set_bool_if_known :: proc(obj: rawptr, selector: cstring, value: bool) {
+		sel := objc.sel(selector)
+		Msg_Responds :: #type proc "c" (self, sel: rawptr, query: rawptr) -> bool
+		if !(Msg_Responds)(objc.msg_send)(obj, objc.sel("respondsToSelector:"), sel) {
+			log.warnf("haptics: CHHapticEngine has no %s; skipped", selector)
+			return
+		}
+		(Msg_Set_Bool)(objc.msg_send)(obj, sel, value)
 	}
 
 	// A string constant exported by Core Haptics, e.g. CHHapticEventTypeHapticContinuous.

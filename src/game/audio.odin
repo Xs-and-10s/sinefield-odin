@@ -64,11 +64,19 @@ TONE_WAVE    :: Tone_Wave.Square
 TONE_GAIN    :: #config(TONE_GAIN, 0.004)
 TONE_SWELL   :: 0.35  // extra loudness at a peak or trough
 TONE_LOWPASS :: 3500.0 // Hz; takes the fizz off the edges
-// On the start screen and the race pages the tone plays one full swing of
-// the ball (it starts and ends on the center line), fades over
-// MENU_TONE_FADE, and stays quiet until a run starts.
-MENU_TONE_SECONDS :: 1.0 / FREQUENCY_HZ
-MENU_TONE_FADE    :: 0.08
+// On the start screen and the race pages the tone plays MENU_TONE_CYCLES
+// full swings of the ball, starting and ending on the center line, then
+// stays quiet until a run starts.
+//
+// It waits until sound is really coming out: right after launch the audio
+// device takes a moment to start, and Bluetooth headphones swallow the first
+// part of a sound after a silence. So it starts once the device has been
+// draining audio for MENU_TONE_WARMUP, and no sooner than MENU_TONE_DELAY
+// into the menu, at the ball's next crossing of the center line.
+MENU_TONE_CYCLES :: 2
+MENU_TONE_DELAY  :: 0.5  // seconds into the menu
+MENU_TONE_WARMUP :: 0.25 // seconds of the device playing before the tone may start
+MENU_TONE_FADE   :: 0.06 // fade in and out, so the edges don't click
 
 Tone_Wave :: enum {
 	Square,   // hollow, retro, Game Boy
@@ -111,6 +119,9 @@ Audio :: struct {
 	tone_freq:  f32,
 	tone_gain:  f32,
 	master:     f32, // fades toward 0 when muted, so muting doesn't click
+	menu_start:   f64, // game time the menu tone starts; < 0 = not yet (see MENU_TONE_CYCLES)
+	flowing:      f64, // seconds the device has been taking audio
+	last_queued:  c.int, // bytes queued after the last top-up
 	drums:      Drums,
 	buf:        [AUDIO_CHUNK]f32,
 }
@@ -134,6 +145,7 @@ audio_make_sounds :: proc(a: ^Audio) {
 	drums_init(&a.drums)
 	a.tone_freq = TONE_LOW
 	a.wave = TONE_WAVE
+	a.menu_start = -1
 }
 
 audio_quit :: proc(a: ^Audio) {
@@ -249,17 +261,34 @@ audio_pump :: proc(a: ^Audio, s: ^State) {
 	s.sfx_count = 0
 	if a.stream == nil do return
 
+	// Is the device really playing? Then it has drained some of what we
+	// queued last frame.
+	if sdl.GetAudioStreamQueued(a.stream) < a.last_queued {
+		a.flowing += f64(AUDIO_AHEAD) // roughly; only compared to MENU_TONE_WARMUP
+	}
+
 	// Drop audio that's queued but not yet playing, so the new sound starts
 	// now instead of after it. The tone loses a few ms, which the boom hides.
 	if started do clear_queued(a)
 	drums_update(&a.drums, drum_source(s))
 
+	menu := s.phase == .Ready
+	if !menu {
+		a.menu_start = -1
+	} else if a.menu_start < 0 && a.flowing >= MENU_TONE_WARMUP {
+		// The next center-line crossing (every half period) after the delay,
+		// as it will be heard.
+		first := max(s.time + f64(audio_sync), MENU_TONE_DELAY)
+		half := 0.5 / f64(FREQUENCY_HZ)
+		a.menu_start = math.ceil(first / half) * half
+	}
 	src := Tone_Source{
-		time   = s.time,
-		center = s.center,
-		target = s.center_target,
-		alive  = s.phase != .Dead,
-		menu   = s.phase == .Ready,
+		time       = s.time,
+		center     = s.center,
+		target     = s.center_target,
+		alive      = s.phase != .Dead,
+		menu       = menu,
+		menu_start = a.menu_start,
 	}
 	master: f32 = s.settings.muted ? 0 : 1
 	bytes_per_second := f64(AUDIO_RATE * size_of(f32))
@@ -273,6 +302,7 @@ audio_pump :: proc(a: ^Audio, s: ^State) {
 		synth(a, src, t0, master)
 		sdl.PutAudioStreamData(a.stream, &a.buf[0], c.int(size_of(a.buf)))
 	}
+	a.last_queued = sdl.GetAudioStreamQueued(a.stream)
 }
 
 // A snapshot of what the tone needs, so the synth can work out where the
@@ -282,12 +312,13 @@ Tone_Source :: struct {
 	center: f32,
 	target: f32, // where the center line is heading
 	alive:  bool,
-	menu:   bool, // not in a run yet: only the first swing is heard
+	menu:   bool, // not in a run yet: only MENU_TONE_CYCLES swings are heard
+	menu_start: f64, // when those start; < 0 = not yet
 }
 
 // Pitch and loudness at game time t. Pitch follows the ball's height;
 // loudness swells at each peak and trough and goes quiet once the ball is gone
-// (or, on the menus, after the first swing).
+// (or, on the menus, after MENU_TONE_CYCLES swings).
 tone_at :: proc(src: Tone_Source, t: f64) -> (freq, gain: f32) {
 	ahead := f32(max(t - src.time, 0))
 	center := src.target + (src.center - src.target) * math.exp(-CENTER_LERP * ahead)
@@ -295,7 +326,11 @@ tone_at :: proc(src: Tone_Source, t: f64) -> (freq, gain: f32) {
 	y := center + AMPLITUDE * w
 	freq = f32(TONE_LOW) * math.pow(f32(TONE_HIGH / TONE_LOW), clamp(1 - y, 0, 1))
 	gain = src.alive ? TONE_GAIN * (1 + TONE_SWELL * math.pow(abs(w), GLOW_SHARPNESS)) : 0
-	if src.menu do gain *= clamp(f32(MENU_TONE_SECONDS - t) / MENU_TONE_FADE, 0, 1)
+	if src.menu {
+		if src.menu_start < 0 do return freq, 0
+		end := src.menu_start + MENU_TONE_CYCLES / f64(FREQUENCY_HZ)
+		gain *= clamp(f32(min(t - src.menu_start, end - t)) / MENU_TONE_FADE, 0, 1)
+	}
 	return
 }
 

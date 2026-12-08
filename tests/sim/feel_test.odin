@@ -1,5 +1,5 @@
 /*
-Haptics the game asks for, and the menu tone: one swing, then quiet until a
+Haptics the game asks for, and the menu tone: two swings, then quiet until a
 run starts.
 */
 package sim_test
@@ -66,14 +66,21 @@ mine_haptics_are_spaced :: proc(t: ^testing.T) {
 }
 
 @(test)
-menu_tone_plays_one_swing :: proc(t: ^testing.T) {
-	src := game.Tone_Source{center = 0.5, target = 0.5, alive = true, menu = true}
-	_, start := game.tone_at(src, 0.2)
-	testing.expect(t, start > 0, "the tone should sound during the first swing")
-	_, after := game.tone_at(src, game.MENU_TONE_SECONDS + 0.01)
-	testing.expect(t, after == 0, "the tone should be silent after the first swing")
+menu_tone_plays_two_swings :: proc(t: ^testing.T) {
+	src := game.Tone_Source{center = 0.5, target = 0.5, alive = true, menu = true, menu_start = -1}
+	_, waiting := game.tone_at(src, 0.2)
+	testing.expect(t, waiting == 0, "the tone should wait until sound is really playing")
+
+	src.menu_start = 2.0
+	cycles := f64(game.MENU_TONE_CYCLES) / game.FREQUENCY_HZ
+	_, before := game.tone_at(src, 1.9)
+	_, early := game.tone_at(src, 2.0 + 0.3)
+	_, late := game.tone_at(src, 2.0 + cycles - 0.3)
+	_, after := game.tone_at(src, 2.0 + cycles + 0.01)
 	_, later := game.tone_at(src, 30)
-	testing.expect(t, later == 0, "the tone should stay silent on the menu")
+	testing.expect(t, before == 0, "no tone before it starts")
+	testing.expect(t, early > 0 && late > 0, "the tone should sound through every swing")
+	testing.expect(t, after == 0 && later == 0, "the tone should stay silent on the menu afterwards")
 
 	src.menu = false // a run has started
 	_, playing := game.tone_at(src, 30)

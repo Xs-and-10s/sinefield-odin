@@ -135,10 +135,12 @@ collect :: proc(s: ^State, p: Pickup) {
 		s.bonus += BONUS_POINTS
 		s.score_pop = 1
 		play_sfx(s, .Chime, 0.45)
+		play_haptic(s, .Bonus, 0.6)
 		popup(s, "+5", p.x, p.y)
 	case .Shield:
 		s.shield = true
 		play_sfx(s, .Shield_Up, 0.6)
+		play_haptic(s, .Shield_Up)
 		popup(s, "SHIELD", p.x, p.y)
 	}
 }

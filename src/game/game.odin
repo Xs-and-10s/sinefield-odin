@@ -19,6 +19,7 @@ Files in this package:
 	pickups.odin    +5 bonuses and shields
 	background.odin parallax stars, dust, far mines, and a faint foreground
 	audio.odin      procedural sound: explosion, ball tone, mixing
+	haptics.odin    what each event should feel like (the app plays them)
 	draw.odin       rendering and the HUD
 
 Positions are normalized: x in screen widths and y in screen heights (0..1,
@@ -154,6 +155,9 @@ State :: struct {
 
 	sfx:       [16]Sfx, // sounds requested this frame; the audio mixer drains them
 	sfx_count: int,
+	haptics:          [8]Haptic, // buzzes requested this frame; the app drains them
+	haptic_count:     int,
+	next_mine_haptic: f64, // fx_time; see HAPTIC_MINE_GAP
 
 	using field:   Minefield,
 	using fx:      Fx,
@@ -285,6 +289,7 @@ touch_down :: proc(s: ^State, id: u64, x, y: f32) {
 			}
 		}
 	}
+	if ui || passive do play_haptic(s, .Tap, 0.8) // a button took the tap
 	for &t in s.touches {
 		if !t.active {
 			s.next_order += 1

@@ -217,6 +217,7 @@ minefield_update :: proc(s: ^State, wdt: f32) {
 			s.score_pop = 1
 			if m.near {
 				s.near_misses += 1
+				play_haptic(s, .Near_Miss, 0.8)
 				log.infof("near miss %d", s.near_misses) // in Xcode's console
 			}
 		}

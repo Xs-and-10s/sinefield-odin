@@ -37,6 +37,7 @@ App :: struct {
 	last_ticks: u64,
 	paused:     bool,
 	audio:      game.Audio, // before `game`: after it, the name means the field
+	haptics:    Haptics,
 	game:       game.State,
 	prefs_path: cstring, // settings file in the app's private folder
 	next_latency_check: u64, // ns
@@ -119,6 +120,7 @@ app_iterate :: proc "c" (appstate: rawptr) -> sdl.AppResult {
 	game.draw(&app.game, app.renderer)
 	update_audio_latency(app, now)
 	game.audio_pump(&app.audio, &app.game)
+	haptics_pump(&app.haptics, &app.game, now)
 	if app.game.settings_dirty do save_settings(app)
 	free_all(context.temp_allocator) // HUD text is formatted into temp memory
 	return .CONTINUE
@@ -158,6 +160,7 @@ app_event :: proc "c" (appstate: rawptr, event: ^sdl.Event) -> sdl.AppResult {
 		app.paused = true
 		game.clear_touches(&app.game)
 		game.audio_pause(&app.audio, true)
+		haptics_clear(&app.haptics)
 		log.info("background")
 	case .DID_ENTER_FOREGROUND:
 		app.paused = false

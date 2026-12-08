@@ -9,12 +9,16 @@ pass e.g. `105 1`: the ramp tops out at 65 s, then 40 s at full speed. The
 ball drifts up and down,
 mines are passed at the rate the ramp spawns them, and the run ends in a
 boom. A few near misses and a shield hit happen at fixed times
-(NEAR_MISSES_AT, SHIELD_AT) so their drum reactions can be heard. Writes drums+tone.wav and drums-only.wav (16-bit mono, 48 kHz).
+(NEAR_MISSES_AT, SHIELD_AT) so their drum reactions can be heard. Writes
+drums+tone.wav, drums-only.wav, and tone-only.wav (16-bit mono, 48 kHz).
+
+To try another tone level, add e.g. -define:TONE_GAIN=0.006 before the `--`.
 */
 package audio_preview
 
 import "core:fmt"
 import "core:math"
+import "core:math/rand"
 import "core:os"
 import "core:strconv"
 
@@ -34,10 +38,14 @@ main :: proc() {
 	drums := render(false)
 	write_wav(fmt.tprintf("%s/drums+tone.wav", dir), both)
 	write_wav(fmt.tprintf("%s/drums-only.wav", dir), drums)
-	fmt.printfln("wrote %.1f s to %s", run_seconds + TAIL_SECONDS, dir)
+	write_wav(fmt.tprintf("%s/tone-only.wav", dir), render_tone())
+	fmt.printfln("wrote %.1f s to %s (TONE_GAIN %.4f)", run_seconds + TAIL_SECONDS, dir, game.TONE_GAIN)
 }
 
 render :: proc(with_tone: bool) -> []f32 {
+	// The same random booms and drum hits in both renders, so the two files
+	// differ only by the tone (subtract them to hear or measure it alone).
+	rand.reset(1)
 	a := new(game.Audio)
 	game.audio_make_sounds(a)
 	a.master = 1
@@ -81,6 +89,31 @@ render :: proc(with_tone: bool) -> []f32 {
 		src := game.Tone_Source{time = t, center = center, target = center, alive = alive && with_tone}
 		game.synth(a, src, t, 1)
 		copy(out[c * game.AUDIO_CHUNK:], a.buf[:])
+	}
+	return out
+}
+
+// The tone by itself, exactly as the mixer makes it, for measuring how loud
+// it is against the drums. (drums+tone minus drums-only isn't just the
+// tone: the drums duck under its swells.)
+render_tone :: proc() -> []f32 {
+	a := new(game.Audio)
+	a.wave = game.TONE_WAVE
+	a.tone_freq = game.TONE_LOW
+	chunk_s := f64(game.AUDIO_CHUNK) / game.AUDIO_RATE
+	chunks := int((run_seconds + TAIL_SECONDS) / chunk_s)
+	out := make([]f32, chunks * game.AUDIO_CHUNK)
+	lp_k := f32(1 - math.exp(-math.TAU * game.TONE_LOWPASS / game.AUDIO_RATE))
+	for i in 0 ..< len(out) {
+		t := f64(i) / game.AUDIO_RATE
+		center := 0.5 + 0.25 * math.sin(f32(t) * 0.7) * math.sin(f32(t) * 0.23 + 1)
+		src := game.Tone_Source{time = t, center = center, target = center, alive = t < run_seconds}
+		freq, gain := game.tone_at(src, t)
+		dt := freq / game.AUDIO_RATE
+		a.tone_phase += dt
+		if a.tone_phase >= 1 do a.tone_phase -= 1
+		a.tone_lp += (game.oscillator(a.wave, a.tone_phase, dt) - a.tone_lp) * lp_k
+		out[i] = a.tone_lp * gain
 	}
 	return out
 }

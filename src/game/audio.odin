@@ -58,9 +58,17 @@ MAX_VOICES   :: 12
 TONE_LOW     :: 330.0 // Hz at the bottom of the screen
 TONE_HIGH    :: 990.0 // Hz at the top
 TONE_WAVE    :: Tone_Wave.Square
-TONE_GAIN    :: 0.010 // quiet: a backing hum under the drums; square waves are loud for their size
+// Quiet: a backing hum under the drums; square waves are loud for their
+// size. 0.010 until 2026-12; Mark wanted it at roughly 30-40% of that.
+// Previews can try other levels with -define:TONE_GAIN=0.006.
+TONE_GAIN    :: #config(TONE_GAIN, 0.004)
 TONE_SWELL   :: 0.35  // extra loudness at a peak or trough
 TONE_LOWPASS :: 3500.0 // Hz; takes the fizz off the edges
+// On the start screen and the race pages the tone plays one full swing of
+// the ball (it starts and ends on the center line), fades over
+// MENU_TONE_FADE, and stays quiet until a run starts.
+MENU_TONE_SECONDS :: 1.0 / FREQUENCY_HZ
+MENU_TONE_FADE    :: 0.08
 
 Tone_Wave :: enum {
 	Square,   // hollow, retro, Game Boy
@@ -251,6 +259,7 @@ audio_pump :: proc(a: ^Audio, s: ^State) {
 		center = s.center,
 		target = s.center_target,
 		alive  = s.phase != .Dead,
+		menu   = s.phase == .Ready,
 	}
 	master: f32 = s.settings.muted ? 0 : 1
 	bytes_per_second := f64(AUDIO_RATE * size_of(f32))
@@ -273,10 +282,12 @@ Tone_Source :: struct {
 	center: f32,
 	target: f32, // where the center line is heading
 	alive:  bool,
+	menu:   bool, // not in a run yet: only the first swing is heard
 }
 
 // Pitch and loudness at game time t. Pitch follows the ball's height;
-// loudness swells at each peak and trough and goes quiet once the ball is gone.
+// loudness swells at each peak and trough and goes quiet once the ball is gone
+// (or, on the menus, after the first swing).
 tone_at :: proc(src: Tone_Source, t: f64) -> (freq, gain: f32) {
 	ahead := f32(max(t - src.time, 0))
 	center := src.target + (src.center - src.target) * math.exp(-CENTER_LERP * ahead)
@@ -284,6 +295,7 @@ tone_at :: proc(src: Tone_Source, t: f64) -> (freq, gain: f32) {
 	y := center + AMPLITUDE * w
 	freq = f32(TONE_LOW) * math.pow(f32(TONE_HIGH / TONE_LOW), clamp(1 - y, 0, 1))
 	gain = src.alive ? TONE_GAIN * (1 + TONE_SWELL * math.pow(abs(w), GLOW_SHARPNESS)) : 0
+	if src.menu do gain *= clamp(f32(MENU_TONE_SECONDS - t) / MENU_TONE_FADE, 0, 1)
 	return
 }
 

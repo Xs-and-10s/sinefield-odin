@@ -1,6 +1,6 @@
 /*
-Haptics the game asks for, and the menu tone: three swings ending on a peak,
-then quiet until a run starts.
+Haptics the game asks for, and the menu tone: three swings ending on the
+center line, then quiet until a run starts.
 */
 package sim_test
 
@@ -75,8 +75,8 @@ menu_tone_plays_its_swings :: proc(t: ^testing.T) {
 	src.menu_start = 2.0
 	cycles := f64(game.MENU_TONE_CYCLES) / game.FREQUENCY_HZ
 	end := game.menu_tone_end(src.menu_start)
-	testing.expect(t, end >= 2.0 + cycles && end < 2.0 + cycles + 1 / game.FREQUENCY_HZ, "at least the full swings, then the next peak")
-	testing.expectf(t, math.sin(f32(end) * game.FREQUENCY_HZ * math.TAU) < -0.999, "should end at the top of a swing (end %.3f)", end)
+	testing.expect(t, abs(end - (2.0 + cycles)) < 1e-9, "should play exactly the full swings")
+	testing.expectf(t, abs(math.sin(f32(end) * game.FREQUENCY_HZ * math.TAU)) < 0.001, "should end on the center line (end %.3f)", end)
 	_, before := game.tone_at(src, 1.9)
 	_, early := game.tone_at(src, 2.0 + 0.3)
 	_, late := game.tone_at(src, end - 0.1)

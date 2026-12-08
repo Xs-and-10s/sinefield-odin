@@ -34,6 +34,7 @@ constants (amplitude, frequency, lerp speed, `SHOW_CENTER`) are at the top of
 | `tests/net_e2e/`             | End-to-end Daily Race test against a real server (`scripts/test_net_local.sh`). |
 | `tests/race_e2e/`            | End-to-end live race test, three players at once (same script).        |
 | `ios/project.yml`            | XcodeGen spec for the iOS app target.                                   |
+| `docs/privacy.html`          | Privacy policy page, served by GitHub Pages (for TestFlight / App Store). |
 | `ios/main.c`                 | Three-line C `main` that calls into the Odin library.                   |
 | `scripts/run_desktop.sh`     | Build and run on macOS/Linux.                                           |
 | `scripts/build_ios_lib.sh`   | Build `libsinefield.a` (and the bridge) for device or simulator. Xcode runs it. |
@@ -268,6 +269,34 @@ The Xcode pre-build phase runs `scripts/build_ios_lib.sh`, which picks
 `iphone` or `iphonesimulator` from Xcode's `PLATFORM_NAME`. Xcode doesn't see
 your shell `PATH`. If the build says odin isn't found, create
 `ios/local.env` (git-ignored) containing `ODIN=/path/to/odin`.
+
+### TestFlight
+
+The repo side is ready for App Store Connect:
+
+- **Icon:** `ios/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png`, one
+  1024 px opaque PNG (Xcode makes the other sizes). Redraw it with
+  `python3 tools/icon/make_icon.py ios/Assets.xcassets/AppIcon.appiconset/AppIcon-1024.png` (needs Pillow).
+- **Version and build:** `MARKETING_VERSION` and `CURRENT_PROJECT_VERSION` in
+  `ios/project.yml`. Every upload needs a higher build number:
+  `scripts/bump_build.sh` adds one and regenerates the project;
+  `scripts/bump_build.sh 0.2.0` starts a new version at build 1.
+- **Export compliance:** `ITSAppUsesNonExemptEncryption = NO`. The only
+  encryption is TLS from Apple's Security framework (the bridge uses
+  native-tls; no rustls, ring or OpenSSL is built for iOS).
+- **Privacy manifests:** `ios/PrivacyInfo.xcprivacy` for the app, and
+  `scripts/sdl_privacy_manifest.sh` (run by the pre-build script) adds
+  `ios/SDL3-PrivacyInfo.xcprivacy` to SDL3.framework if the SDL release lacks
+  one. Without them the upload fails with ITMS-91053.
+- **Privacy policy:** `docs/privacy.html`, served by GitHub Pages
+  (Settings → Pages → Deploy from a branch → `main`, `/docs`) at
+  <https://xs-and-10s.github.io/sinefield-odin/privacy.html>.
+
+To ship a build: `scripts/bump_build.sh`, then in Xcode choose
+**Any iOS Device (arm64)**, **Product → Archive**, and in the Organizer
+**Distribute App → TestFlight & App Store**. The full walkthrough, from
+creating the app in App Store Connect to inviting friends with a public link,
+is in [testflight.md](testflight.md).
 
 ## Verified so far
 

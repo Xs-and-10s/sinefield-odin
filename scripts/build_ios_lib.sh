@@ -41,6 +41,9 @@ esac
 
 MIN_OS="${IPHONEOS_DEPLOYMENT_TARGET:-17.4}"
 
+# SDL3.framework needs a privacy manifest for App Store Connect uploads.
+"$ROOT/scripts/sdl_privacy_manifest.sh"
+
 if [[ "${CONFIGURATION:-Debug}" == "Release" ]]; then
 	OPT=(-o:speed)
 else

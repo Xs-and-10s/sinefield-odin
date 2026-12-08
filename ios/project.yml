@@ -19,6 +19,9 @@ targets:
     platform: iOS
     sources:
       - path: main.c
+      - path: Assets.xcassets             # the app icon (tools/icon/make_icon.py)
+      - path: PrivacyInfo.xcprivacy       # required-reason APIs; see the file
+        buildPhase: resources
 
     preBuildScripts:
       - name: Build Odin library
@@ -35,6 +38,15 @@ targets:
       path: Info.plist                    # generated from the properties below
       properties:
         CFBundleDisplayName: Sinefield
+        # Filled from the build settings below; scripts/bump_build.sh edits those.
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSRequiresIPhoneOS: true
+        LSApplicationCategoryType: public.app-category.arcade-games
+        # Only standard TLS through Apple's Security framework (native-tls in
+        # the bridge; no rustls/ring/openssl on iOS). That is exempt, so no
+        # export-compliance question on every upload.
+        ITSAppUsesNonExemptEncryption: false
         UILaunchScreen: {}                # full-screen launch without a storyboard
         UIRequiresFullScreen: true
         UIStatusBarHidden: true
@@ -52,6 +64,12 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.xsand10s.sinefield
+        # The version testers see, and the build number that must go up with
+        # every upload. Change them with scripts/bump_build.sh.
+        MARKETING_VERSION: "0.1.0"
+        CURRENT_PROJECT_VERSION: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_STYLE: Automatic
         TARGETED_DEVICE_FAMILY: "1,2"     # iPhone and iPad
         # Link the Odin library and the Rust network bridge that the
         # pre-build script just made. The bridge uses Apple's TLS (Security,

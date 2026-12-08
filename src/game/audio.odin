@@ -64,9 +64,10 @@ TONE_WAVE    :: Tone_Wave.Square
 TONE_GAIN    :: #config(TONE_GAIN, 0.004)
 TONE_SWELL   :: 0.35  // extra loudness at a peak or trough
 TONE_LOWPASS :: 3500.0 // Hz; takes the fizz off the edges
-// On the start screen and the race pages the tone plays MENU_TONE_CYCLES
-// full swings of the ball, starting and ending on the center line, then
-// stays quiet until a run starts.
+// On the start screen and the race pages the tone plays at least
+// MENU_TONE_CYCLES full swings of the ball, starting on the center line and
+// ending on a peak (the top of a swing, the highest note), then stays quiet
+// until a run starts.
 //
 // It waits until sound is really coming out: right after launch the audio
 // device takes a moment to start, and Bluetooth headphones swallow the first
@@ -328,10 +329,19 @@ tone_at :: proc(src: Tone_Source, t: f64) -> (freq, gain: f32) {
 	gain = src.alive ? TONE_GAIN * (1 + TONE_SWELL * math.pow(abs(w), GLOW_SHARPNESS)) : 0
 	if src.menu {
 		if src.menu_start < 0 do return freq, 0
-		end := src.menu_start + MENU_TONE_CYCLES / f64(FREQUENCY_HZ)
+		end := menu_tone_end(src.menu_start)
 		gain *= clamp(f32(min(t - src.menu_start, end - t)) / MENU_TONE_FADE, 0, 1)
 	}
 	return
+}
+
+// When the menu tone stops: the first peak (top of the swing, highest note)
+// after MENU_TONE_CYCLES full swings. The ball is highest on screen where the
+// wave is -1 (y grows downward), a quarter period before a cycle ends.
+menu_tone_end :: proc(start: f64) -> f64 {
+	f := f64(FREQUENCY_HZ)
+	k := math.ceil((start + MENU_TONE_CYCLES / f) * f - 0.75)
+	return (k + 0.75) / f
 }
 
 start_voice :: proc(a: ^Audio, e: Sfx) {

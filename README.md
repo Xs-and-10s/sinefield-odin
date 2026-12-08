@@ -294,7 +294,9 @@ The repo side is ready for App Store Connect:
 
 To ship a build: `scripts/bump_build.sh`, then in Xcode choose
 **Any iOS Device (arm64)**, **Product → Archive**, and in the Organizer
-**Distribute App → App Store Connect → Upload**.
+**Distribute App → TestFlight & App Store**. The full walkthrough, from
+creating the app in App Store Connect to inviting friends with a public link,
+is in [testflight.md](testflight.md).
 
 ## Verified so far
 

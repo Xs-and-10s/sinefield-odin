@@ -1,5 +1,5 @@
 /*
-Haptics the game asks for, and the menu tone: two swings ending on a peak,
+Haptics the game asks for, and the menu tone: three swings ending on a peak,
 then quiet until a run starts.
 */
 package sim_test
@@ -67,7 +67,7 @@ mine_haptics_are_spaced :: proc(t: ^testing.T) {
 }
 
 @(test)
-menu_tone_plays_two_swings :: proc(t: ^testing.T) {
+menu_tone_plays_its_swings :: proc(t: ^testing.T) {
 	src := game.Tone_Source{center = 0.5, target = 0.5, alive = true, menu = true, menu_start = -1}
 	_, waiting := game.tone_at(src, 0.2)
 	testing.expect(t, waiting == 0, "the tone should wait until sound is really playing")

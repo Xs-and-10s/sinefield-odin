@@ -74,7 +74,7 @@ TONE_LOWPASS :: 3500.0 // Hz; takes the fizz off the edges
 // part of a sound after a silence. So it starts once the device has been
 // draining audio for MENU_TONE_WARMUP, and no sooner than MENU_TONE_DELAY
 // into the menu, at the ball's next crossing of the center line.
-MENU_TONE_CYCLES :: 2
+MENU_TONE_CYCLES :: 3
 MENU_TONE_DELAY  :: 0.5  // seconds into the menu
 MENU_TONE_WARMUP :: 0.25 // seconds of the device playing before the tone may start
 MENU_TONE_FADE   :: 0.06 // fade in and out, so the edges don't click

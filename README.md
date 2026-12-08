@@ -128,7 +128,7 @@ when the tone swells. `DRUM_GAIN` sets its level and `DRUMS_ENABLED` turns it
 off. Render a preview with `odin run tools/audio_preview -- /tmp` (fast-forwarded), or a real-time run with `odin run tools/audio_preview -- /tmp 105 1`.
 `TONE_GAIN` sets the tone's level; try another without editing code with
 `odin run tools/audio_preview -define:TONE_GAIN=0.006 -- /tmp 105 1`. On the
-start screen and race pages the tone plays two full swings of the ball (once
+start screen and race pages the tone plays three full swings of the ball (once
 sound is really coming out), ending on the top of a swing, then stays quiet until a run starts.
 
 Haptics (iOS): menu buttons tick, +5 bumps softly, a shield pickup gives a

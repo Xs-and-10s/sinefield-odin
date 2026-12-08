@@ -58,9 +58,19 @@ MAX_VOICES   :: 12
 TONE_LOW     :: 330.0 // Hz at the bottom of the screen
 TONE_HIGH    :: 990.0 // Hz at the top
 TONE_WAVE    :: Tone_Wave.Square
-TONE_GAIN    :: 0.010 // quiet: a backing hum under the drums; square waves are loud for their size
+// Quiet: a backing hum under the drums; square waves are loud for their
+// size. 0.010 until 2026-12; Mark wanted it at roughly 30-40% of that.
+// Previews can try other levels with -define:TONE_GAIN=0.006.
+TONE_GAIN    :: #config(TONE_GAIN, 0.004)
 TONE_SWELL   :: 0.35  // extra loudness at a peak or trough
 TONE_LOWPASS :: 3500.0 // Hz; takes the fizz off the edges
+// The start screen and race pages are silent. A button tap plays the
+// pickup chime; when a run starts, the tone comes in at the ball's first
+// crossing of the center line at least TONE_IN_GAP later (so it never steps
+// on the chime), easing in over TONE_FADE_IN, and the drums start with it,
+// on beat one (drums.odin).
+TONE_IN_GAP  :: 0.15 // seconds after the run starts
+TONE_FADE_IN :: 0.2  // seconds; ease-out, so it arrives quickly but doesn't click
 
 Tone_Wave :: enum {
 	Square,   // hollow, retro, Game Boy
@@ -244,16 +254,25 @@ audio_pump :: proc(a: ^Audio, s: ^State) {
 	// Drop audio that's queued but not yet playing, so the new sound starts
 	// now instead of after it. The tone loses a few ms, which the boom hides.
 	if started do clear_queued(a)
-	drums_update(&a.drums, drum_source(s))
+	bytes_per_second := f64(AUDIO_RATE * size_of(f32))
+
+	tone_in := tone_in_time(s.run_start)
+	drum_src := drum_source(s)
+	// The drums start with the tone. The next sample synthesized (drum
+	// clock now) is heard at game time `heard`.
+	heard := s.time + f64(sdl.GetAudioStreamQueued(a.stream)) / bytes_per_second + f64(audio_sync)
+	drum_src.start_delay = max(tone_in - heard, 0)
+	drums_update(&a.drums, drum_src)
 
 	src := Tone_Source{
-		time   = s.time,
-		center = s.center,
-		target = s.center_target,
-		alive  = s.phase != .Dead,
+		time    = s.time,
+		center  = s.center,
+		target  = s.center_target,
+		alive   = s.phase != .Dead,
+		menu    = s.phase == .Ready,
+		tone_in = tone_in,
 	}
 	master: f32 = s.settings.muted ? 0 : 1
-	bytes_per_second := f64(AUDIO_RATE * size_of(f32))
 	ahead := c.int(AUDIO_AHEAD * bytes_per_second)
 	for {
 		queued := sdl.GetAudioStreamQueued(a.stream)
@@ -273,10 +292,13 @@ Tone_Source :: struct {
 	center: f32,
 	target: f32, // where the center line is heading
 	alive:  bool,
+	menu:    bool, // not in a run yet: silent
+	tone_in: f64,  // game time the tone comes in this run (tone_in_time)
 }
 
 // Pitch and loudness at game time t. Pitch follows the ball's height;
-// loudness swells at each peak and trough and goes quiet once the ball is gone.
+// loudness swells at each peak and trough and goes quiet once the ball is gone
+// (and is silent on the menus, and until it comes in at the start of a run).
 tone_at :: proc(src: Tone_Source, t: f64) -> (freq, gain: f32) {
 	ahead := f32(max(t - src.time, 0))
 	center := src.target + (src.center - src.target) * math.exp(-CENTER_LERP * ahead)
@@ -284,7 +306,17 @@ tone_at :: proc(src: Tone_Source, t: f64) -> (freq, gain: f32) {
 	y := center + AMPLITUDE * w
 	freq = f32(TONE_LOW) * math.pow(f32(TONE_HIGH / TONE_LOW), clamp(1 - y, 0, 1))
 	gain = src.alive ? TONE_GAIN * (1 + TONE_SWELL * math.pow(abs(w), GLOW_SHARPNESS)) : 0
+	if src.menu do return freq, 0
+	x := clamp(f32(t - src.tone_in) / TONE_FADE_IN, 0, 1)
+	gain *= 1 - (1 - x) * (1 - x) // ease-out
 	return
+}
+
+// When the tone comes in for a run that started at `run_start`: the ball's
+// first center-line crossing (every half period) at least TONE_IN_GAP later.
+tone_in_time :: proc(run_start: f64) -> f64 {
+	half := 0.5 / f64(FREQUENCY_HZ)
+	return math.ceil((run_start + TONE_IN_GAP) / half) * half
 }
 
 start_voice :: proc(a: ^Audio, e: Sfx) {

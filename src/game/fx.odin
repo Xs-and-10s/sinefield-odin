@@ -132,6 +132,7 @@ shield_break :: proc(s: ^State, mine_index: int) {
 	s.invulnerable = SHIELD_GRACE
 	schedule_shield(s) // a held shield doesn't bank time toward the next one
 	play_sfx(s, .Shield_Break, 0.6)
+	play_haptic(s, .Shield_Break)
 	detonate(s, mine_index)
 	s.chain += CHAIN_BONUS // a mine destroyed is a mine passed
 	s.score_pop = 1
@@ -146,6 +147,7 @@ ball_explode :: proc(s: ^State) {
 
 	s.phase = .Dead
 	s.dead_time = 0
+	play_haptic(s, .Death) // now, as the boom is heard and the blast appears
 	s.hitstop = HITSTOP
 	s.slowmo = 1
 	s.flash = 1
@@ -186,6 +188,7 @@ burn_fuses :: proc(s: ^State, dt: f32) {
 		if m.fuse <= 0 {
 			m.alive = false
 			start_explosion(s, m.x, m.y, 0, false, m.size)
+			play_haptic(s, .Mine, 0.4 + 0.15 * m.size) // bigger mines hit harder
 		}
 	}
 }

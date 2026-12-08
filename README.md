@@ -19,6 +19,9 @@ constants (amplitude, frequency, lerp speed, `SHOW_CENTER`) are at the top of
 | `src/game/draw.odin`         | Rendering and the HUD (score, mute button, start and game-over text).   |
 | `src/game/pickups.odin`      | +5 bonuses and shields.                                                 |
 | `src/game/audio.odin`        | Procedural sound: explosion sample, ball tone, main-thread mixer.       |
+| `src/game/haptics.odin`      | Which events buzz, and how hard (the game only asks).                   |
+| `src/haptics.odin`           | Plays them: UIKit taps and a Core Haptics crash rumble on iOS.          |
+| `src/objc_ios.odin`          | The few Objective-C runtime calls used for AVAudioSession and haptics.  |
 | `src/game/ghosts.odin`       | Daily Race: recording your path, replaying other players' ghosts.       |
 | `src/game/race.odin`         | Live races: race menu, code keypad, lobby, other racers, reports.      |
 | `src/game/draw_race.odin`    | Drawing the race pages, other racers and race results.                  |
@@ -123,6 +126,18 @@ rim clicks and stick patterns as the mines crowd in, then full drums, fills
 and double time, and a tremolo and ambient drone at top speed. It stays out of the tone's 330-990 Hz band and dips
 when the tone swells. `DRUM_GAIN` sets its level and `DRUMS_ENABLED` turns it
 off. Render a preview with `odin run tools/audio_preview -- /tmp` (fast-forwarded), or a real-time run with `odin run tools/audio_preview -- /tmp 105 1`.
+`TONE_GAIN` sets the tone's level; try another without editing code with
+`odin run tools/audio_preview -define:TONE_GAIN=0.006 -- /tmp 105 1`. The
+start screen and race pages are silent: a button tap plays the pickup chime,
+and when a run starts the tone eases in (`TONE_FADE_IN`) at the ball's next
+center-line crossing, with the drums opening on a single don at the same
+moment. `odin run tools/audio_preview -- /tmp intro` renders that start.
+
+Haptics (iOS): menu buttons tick, +5 bumps softly, a shield pickup gives a
+double tap, a near miss a sharp tick, and each mine blast a thump (spaced so
+a big chain doesn't turn to mush). Crashes rumble: Core Haptics plays a hard
+hit and a tumbling, fading rumble when the ball dies, and a shorter one when
+a shield breaks. They follow the phone's System Haptics setting.
 The speaker button (top right) mutes everything; the best score and mute
 setting are saved in SDL's pref folder.
 

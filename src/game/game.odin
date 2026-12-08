@@ -19,6 +19,7 @@ Files in this package:
 	pickups.odin    +5 bonuses and shields
 	background.odin parallax stars, dust, far mines, and a faint foreground
 	audio.odin      procedural sound: explosion, ball tone, mixing
+	haptics.odin    what each event should feel like (the app plays them)
 	draw.odin       rendering and the HUD
 
 Positions are normalized: x in screen widths and y in screen heights (0..1,
@@ -143,6 +144,7 @@ State :: struct {
 
 	phase:     Phase,
 	run_time:  f32, // seconds alive this run; drives difficulty
+	run_start: f64, // game time the run started (the tone and drums come in after it)
 	dead_time: f32, // seconds since the ball exploded
 	distance:  f32, // how far the world has scrolled, in screen widths
 	speed:     f32, // scroll speed, screen widths per second
@@ -154,6 +156,9 @@ State :: struct {
 
 	sfx:       [16]Sfx, // sounds requested this frame; the audio mixer drains them
 	sfx_count: int,
+	haptics:          [8]Haptic, // buzzes requested this frame; the app drains them
+	haptic_count:     int,
+	next_mine_haptic: f64, // fx_time; see HAPTIC_MINE_GAP
 
 	using field:   Minefield,
 	using fx:      Fx,
@@ -284,6 +289,12 @@ touch_down :: proc(s: ^State, id: u64, x, y: f32) {
 				passive = true
 			}
 		}
+	}
+	if ui || passive {
+		// A button took the tap. The menus are silent, so this chime is the
+		// first sound; the tone and drums follow once a run starts.
+		play_haptic(s, .Tap, 0.8)
+		if !on_mute_button(s, x, y) do play_sfx(s, .Chime, 0.45)
 	}
 	for &t in s.touches {
 		if !t.active {
@@ -438,6 +449,7 @@ start_run :: proc(s: ^State, seed: u64) {
 	if !s.initialized do init(s)
 	s.phase = .Playing
 	s.run_time = 0
+	s.run_start = s.time
 	s.path_len = 0
 	minefield_start(s, seed)
 }

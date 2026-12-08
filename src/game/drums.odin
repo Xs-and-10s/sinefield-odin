@@ -112,6 +112,7 @@ Drum_Source :: struct {
 	score:   int,
 	near_misses:   int,
 	shield_breaks: int,
+	start_delay:   f64, // seconds from the next sample to beat one, when a run starts
 }
 
 Drums :: struct {
@@ -163,11 +164,11 @@ drum_source :: proc(s: ^State) -> Drum_Source {
 // Once a frame, before synthesis.
 drums_update :: proc(d: ^Drums, src: Drum_Source) {
 	if src.playing && !d.running {
-		// A run starts: bar one, beat one, right now.
+		// A run starts: bar one, beat one, when the tone comes in.
 		d.running = true
 		d.level = 1
 		d.step = 0
-		d.next_step = f64(d.clock)
+		d.next_step = f64(d.clock) + src.start_delay * AUDIO_RATE
 		d.accent = 0
 		d.last_score = src.score
 		d.hold = 0
@@ -386,6 +387,13 @@ schedule_step :: proc(d: ^Drums, at: i64) {
 			drum_hit(d, .Roll, at + half, g * 0.85)
 		}
 		if left == 2 do drum_hit(d, .Ka, at, 0.4 + 0.3 * p)
+		return
+	}
+
+	// The very first beat of a run: one clean don, nothing else. The big
+	// drum is saved for the crashes back in.
+	if d.block == 0 && local == 0 {
+		drum_hit(d, .Don, at, 1.0)
 		return
 	}
 

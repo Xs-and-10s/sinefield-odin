@@ -1,6 +1,6 @@
 /*
-Haptics the game asks for, and the menu tone: three swings ending on the
-center line, then quiet until a run starts.
+Haptics the game asks for, and the silent menus: a chime on a button, then the
+tone eases in on the center line once a run starts.
 */
 package sim_test
 
@@ -67,26 +67,38 @@ mine_haptics_are_spaced :: proc(t: ^testing.T) {
 }
 
 @(test)
-menu_tone_plays_its_swings :: proc(t: ^testing.T) {
-	src := game.Tone_Source{center = 0.5, target = 0.5, alive = true, menu = true, menu_start = -1}
-	_, waiting := game.tone_at(src, 0.2)
-	testing.expect(t, waiting == 0, "the tone should wait until sound is really playing")
+menu_is_silent_then_tone_eases_in :: proc(t: ^testing.T) {
+	src := game.Tone_Source{center = 0.5, target = 0.5, alive = true, menu = true}
+	for x in 0 ..< 100 {
+		_, g := game.tone_at(src, f64(x) * 0.37)
+		testing.expect(t, g == 0, "the menus should be silent")
+	}
 
-	src.menu_start = 2.0
-	cycles := f64(game.MENU_TONE_CYCLES) / game.FREQUENCY_HZ
-	end := game.menu_tone_end(src.menu_start)
-	testing.expect(t, abs(end - (2.0 + cycles)) < 1e-9, "should play exactly the full swings")
-	testing.expectf(t, abs(math.sin(f32(end) * game.FREQUENCY_HZ * math.TAU)) < 0.001, "should end on the center line (end %.3f)", end)
-	_, before := game.tone_at(src, 1.9)
-	_, early := game.tone_at(src, 2.0 + 0.3)
-	_, late := game.tone_at(src, end - 0.1)
-	_, after := game.tone_at(src, end + 0.001)
-	_, later := game.tone_at(src, 30)
-	testing.expect(t, before == 0, "no tone before it starts")
-	testing.expect(t, early > 0 && late > 0, "the tone should sound through every swing")
-	testing.expect(t, after == 0 && later == 0, "the tone should stay silent on the menu afterwards")
+	// A run starts at a few different points in the ball's swing.
+	for run_start in ([?]f64{3.0, 3.1, 3.5, 3.9}) {
+		tone_in := game.tone_in_time(run_start)
+		testing.expectf(t, tone_in >= run_start + game.TONE_IN_GAP, "tone came in on the chime (start %.2f)", run_start)
+		testing.expectf(t, tone_in < run_start + game.TONE_IN_GAP + 0.5 / game.FREQUENCY_HZ + 1e-9, "tone waited past the next crossing (start %.2f)", run_start)
+		testing.expectf(t, abs(math.sin(f32(tone_in) * game.FREQUENCY_HZ * math.TAU)) < 0.001, "tone should come in on the center line (start %.2f)", run_start)
 
-	src.menu = false // a run has started
-	_, playing := game.tone_at(src, 30)
-	testing.expect(t, playing > 0, "the tone should come back once a run starts")
+		src = {center = 0.5, target = 0.5, alive = true, tone_in = tone_in}
+		_, before := game.tone_at(src, tone_in - 0.01)
+		_, part := game.tone_at(src, tone_in + game.TONE_FADE_IN / 2)
+		_, full := game.tone_at(src, tone_in + game.TONE_FADE_IN + 0.3)
+		testing.expect(t, before == 0, "no tone before it comes in")
+		testing.expect(t, part > 0 && part < full, "the tone should ease in")
+	}
+}
+
+@(test)
+menu_buttons_chime :: proc(t: ^testing.T) {
+	s := new(game.State)
+	defer free(s)
+	s.aspect = 393.0 / 852.0
+	game.update(s, DT)
+	tap(s, game.menu_button_rect(s, .Solo))
+	chimed := false
+	for e in s.sfx[:s.sfx_count] do if e.kind == .Chime do chimed = true
+	testing.expect(t, chimed, "SOLO should chime")
+	testing.expect(t, s.run_start == s.time, "the run should remember when it started")
 }

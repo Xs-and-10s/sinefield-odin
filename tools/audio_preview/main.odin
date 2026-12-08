@@ -13,6 +13,12 @@ boom. A few near misses and a shield hit happen at fixed times
 drums+tone.wav, drums-only.wav, and tone-only.wav (16-bit mono, 48 kHz).
 
 To try another tone level, add e.g. -define:TONE_GAIN=0.006 before the `--`.
+
+	odin run tools/audio_preview -- out_dir intro
+
+renders intro.wav instead: the start of a run, three times, the SOLO tap
+landing at a different point in the ball's swing each time. Silent menu,
+the chime, then the tone and drums coming in.
 */
 package audio_preview
 
@@ -32,6 +38,11 @@ SHIELD_AT      :: 30.0
 
 main :: proc() {
 	dir := len(os.args) > 1 ? os.args[1] : "."
+	if len(os.args) > 2 && os.args[2] == "intro" {
+		write_wav(fmt.tprintf("%s/intro.wav", dir), render_intro())
+		fmt.printfln("wrote %s/intro.wav", dir)
+		return
+	}
 	if len(os.args) > 2 do run_seconds, _ = strconv.parse_f64(os.args[2])
 	if len(os.args) > 3 do ramp_speedup, _ = strconv.parse_f64(os.args[3])
 	both := render(true)
@@ -91,6 +102,45 @@ render :: proc(with_tone: bool) -> []f32 {
 		copy(out[c * game.AUDIO_CHUNK:], a.buf[:])
 	}
 	return out
+}
+
+// Three run starts, each with the tap at a different point in the swing.
+render_intro :: proc() -> []f32 {
+	TAKE_AFTER_TAP :: 7.0 // seconds of run after the tap
+	GAP :: 0.8            // silence between takes
+	out: [dynamic]f32
+	period := 1 / f64(game.FREQUENCY_HZ)
+	for phase in ([?]f64{0.1, 0.45, 0.8}) {
+		rand.reset(1)
+		a := new(game.Audio)
+		game.audio_make_sounds(a)
+		a.master = 1
+		tap := 1.0 + phase * period // a second of silent menu first
+		tone_in := game.tone_in_time(tap)
+		fmt.printfln("take: tap at %.2f s, tone and drums in at %.2f s (%.0f ms after the tap)", tap, tone_in, (tone_in - tap) * 1000)
+		chunk_s := f64(game.AUDIO_CHUNK) / game.AUDIO_RATE
+		chunks := int((tap + TAKE_AFTER_TAP) / chunk_s)
+		for c in 0 ..< chunks {
+			t := f64(c) * chunk_s
+			playing := t >= tap
+			if playing && t - chunk_s < tap do game.start_voice(a, {kind = .Chime, gain = 0.45, rate = 1})
+			run_t := f32(max(t - tap, 0))
+			diff := game.difficulty_at(run_t)
+			game.drums_update(&a.drums, {
+				playing     = playing,
+				density     = diff.density,
+				speed       = clamp((diff.speed - game.SPEED_START) / (game.SPEED_MAX - game.SPEED_START), 0, 1),
+				start_delay = max(tone_in - t, 0),
+			})
+			center := 0.5 + 0.25 * math.sin(f32(t) * 0.7) * math.sin(f32(t) * 0.23 + 1)
+			src := game.Tone_Source{time = t, center = center, target = center, alive = true, menu = !playing, tone_in = tone_in}
+			game.synth(a, src, t, 1)
+			append(&out, ..a.buf[:])
+		}
+		for _ in 0 ..< int(GAP * game.AUDIO_RATE) do append(&out, 0)
+		game.audio_quit(a)
+	}
+	return out[:]
 }
 
 // The tone by itself, exactly as the mixer makes it, for measuring how loud

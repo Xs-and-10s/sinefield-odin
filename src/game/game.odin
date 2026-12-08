@@ -144,6 +144,7 @@ State :: struct {
 
 	phase:     Phase,
 	run_time:  f32, // seconds alive this run; drives difficulty
+	run_start: f64, // game time the run started (the tone and drums come in after it)
 	dead_time: f32, // seconds since the ball exploded
 	distance:  f32, // how far the world has scrolled, in screen widths
 	speed:     f32, // scroll speed, screen widths per second
@@ -289,7 +290,12 @@ touch_down :: proc(s: ^State, id: u64, x, y: f32) {
 			}
 		}
 	}
-	if ui || passive do play_haptic(s, .Tap, 0.8) // a button took the tap
+	if ui || passive {
+		// A button took the tap. The menus are silent, so this chime is the
+		// first sound; the tone and drums follow once a run starts.
+		play_haptic(s, .Tap, 0.8)
+		if !on_mute_button(s, x, y) do play_sfx(s, .Chime, 0.45)
+	}
 	for &t in s.touches {
 		if !t.active {
 			s.next_order += 1
@@ -443,6 +449,7 @@ start_run :: proc(s: ^State, seed: u64) {
 	if !s.initialized do init(s)
 	s.phase = .Playing
 	s.run_time = 0
+	s.run_start = s.time
 	s.path_len = 0
 	minefield_start(s, seed)
 }
